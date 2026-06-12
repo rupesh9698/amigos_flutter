@@ -1,0 +1,40 @@
+{
+  "project_info": {
+    "project_number": "370354212447",
+    "firebase_url": "https://amigos-2378-default-rtdb.asia-southeast1.firebasedatabase.app",
+    "project_id": "amigos-2378",
+    "storage_bucket": "amigos-2378.appspot.com"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:370354212447:android:05bf804230048cf35915ea",
+        "android_client_info": {
+          "package_name": "com.chat.amigos"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "370354212447-95fd5e4j76nmu760t3ftvcghm251iiss.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCbF8B4cUl-O2-cyUP-MhU8jTTDbPxreAc"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "370354212447-95fd5e4j76nmu760t3ftvcghm251iiss.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

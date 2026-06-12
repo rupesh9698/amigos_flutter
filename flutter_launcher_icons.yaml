@@ -1,0 +1,35 @@
+# dart run flutter_launcher_icons
+flutter_launcher_icons:
+  # Android Configuration
+  android: true
+  image_path: "assets/icon/logo.png"
+  adaptive_icon_background: "#FFFFFF"
+  adaptive_icon_foreground: "assets/icon/logo.png"
+
+  # iOS Configuration
+  ios: true
+  image_path_ios: "assets/icon/logo.png"
+  background_color_ios: "#FFFFFF"
+
+  # Web Configuration
+  web:
+    generate: true
+    image_path: "assets/icon/logo.png"
+    background_color: "#FFFFFF"
+    theme_color: "#000000"
+
+  # Windows Configuration
+  windows:
+    generate: true
+    image_path: "assets/icon/logo.png"
+    icon_size: 48 # Default sizes are generated automatically
+
+  # macOS Configuration
+  macos:
+    generate: true
+    image_path: "assets/icon/logo.png"
+
+  # Linux Configuration
+  linux:
+    generate: true
+    image_path: "assets/icon/logo.png"

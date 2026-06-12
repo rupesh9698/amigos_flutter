@@ -1,0 +1,22 @@
+{
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "amigos-2378",
+          "appId": "1:370354212447:android:05bf804230048cf35915ea",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "amigos-2378",
+          "configurations": {
+            "android": "1:370354212447:android:05bf804230048cf35915ea",
+            "ios": "1:370354212447:ios:0a912c18a37017425915ea"
+          }
+        }
+      }
+    }
+  }
+}

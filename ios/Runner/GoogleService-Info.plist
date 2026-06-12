@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>ANDROID_CLIENT_ID</key>
+	<string>370354212447-olig4jb0dalussc8h72ckotnkv1lrbrh.apps.googleusercontent.com</string>
+	<key>API_KEY</key>
+	<string>AIzaSyBnGHlr7c98yPsFgqrW4wcjq4KG2sJtlS0</string>
+	<key>GCM_SENDER_ID</key>
+	<string>370354212447</string>
+	<key>PLIST_VERSION</key>
+	<string>1</string>
+	<key>BUNDLE_ID</key>
+	<string>com.chat.amigos</string>
+	<key>PROJECT_ID</key>
+	<string>amigos-2378</string>
+	<key>STORAGE_BUCKET</key>
+	<string>amigos-2378.appspot.com</string>
+	<key>IS_ADS_ENABLED</key>
+	<false></false>
+	<key>IS_ANALYTICS_ENABLED</key>
+	<false></false>
+	<key>IS_APPINVITE_ENABLED</key>
+	<true></true>
+	<key>IS_GCM_ENABLED</key>
+	<true></true>
+	<key>IS_SIGNIN_ENABLED</key>
+	<true></true>
+	<key>GOOGLE_APP_ID</key>
+	<string>1:370354212447:ios:0a912c18a37017425915ea</string>
+	<key>DATABASE_URL</key>
+	<string>https://amigos-2378-default-rtdb.asia-southeast1.firebasedatabase.app</string>
+</dict>
+</plist>
