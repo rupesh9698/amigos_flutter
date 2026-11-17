@@ -1,0 +1,19 @@
+name: amigos_native
+description: Small Android helpers for Amigos (conversation shortcuts and shareable files for chat notifications).
+version: 1.0.0
+publish_to: none
+
+environment:
+  sdk: ^3.11.0
+  flutter: ">=3.3.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.chat.amigos.nativehelpers
+        pluginClass: AmigosNativePlugin

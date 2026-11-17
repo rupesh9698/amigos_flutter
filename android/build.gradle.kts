@@ -20,6 +20,19 @@ subprojects {
         targetCompatibility = "17"
     }
 }
+// whisper_ggml pins an exact NDK build; use the NDK 29 already installed
+// (same release line) instead of downloading another one. Set after the
+// plugin's own build script has run, which would otherwise win.
+subprojects {
+    if (name == "whisper_ggml") {
+        val useInstalledNdk = {
+            extensions.configure<com.android.build.gradle.LibraryExtension> {
+                ndkVersion = "29.0.14206865"
+            }
+        }
+        if (state.executed) useInstalledNdk() else afterEvaluate { useInstalledNdk() }
+    }
+}
 subprojects {
     project.evaluationDependsOn(":app")
 }

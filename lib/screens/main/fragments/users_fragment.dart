@@ -1,3 +1,7 @@
+import '../../../widgets/profile/contacts_friends_section.dart';
+import '../../../widgets/profile/suggestions_section.dart';
+import 'package:amigos/l10n/l10n.dart';
+import '../../../widgets/common/animations.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../../../config/app_colors.dart';
@@ -17,6 +21,19 @@ class UsersFragment extends StatefulWidget {
 class _UsersFragmentState extends State<UsersFragment> {
   final FirestoreService _firestoreService = FirestoreService();
   final String _currentUid = FirebaseAuth.instance.currentUser!.uid;
+
+  // Made once: a new stream on every rebuild would start again from nothing
+  // (and the Friend Requests count would blink out while typing).
+  late final Stream<List<FriendRequestModel>> _received = _firestoreService
+      .streamReceivedRequests(_currentUid);
+  late final Stream<List<FriendRequestModel>> _receivedForList =
+      _firestoreService.streamReceivedRequests(_currentUid);
+  late final Stream<List<FriendRequestModel>> _sent = _firestoreService
+      .streamSentRequests(_currentUid);
+  late final Stream<List<String>> _friendIds = _firestoreService
+      .streamFriendIds(_currentUid);
+  late final Stream<List<UserModel>> _allUsers = _firestoreService
+      .streamAllUsers(_currentUid);
 
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
@@ -58,16 +75,16 @@ class _UsersFragmentState extends State<UsersFragment> {
 
       case FriendStatus.requestSent:
         final confirm = await _showConfirmDialog(
-          title: 'Cancel Request',
+          title: 'Cancel Request'.tr,
           content: 'Cancel your friend request to ${user.name}?',
-          confirmText: 'Cancel Request',
+          confirmText: 'Cancel Request'.tr,
         );
         if (confirm == true) {
           await _firestoreService.cancelFriendRequest(
             senderId: _currentUid,
             receiverId: user.uid,
           );
-          _showSnack('Request cancelled');
+          _showSnack('Request cancelled'.tr);
         }
         break;
 
@@ -111,7 +128,7 @@ class _UsersFragmentState extends State<UsersFragment> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('No'),
+            child: Text('No'.tr),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
@@ -137,17 +154,11 @@ class _UsersFragmentState extends State<UsersFragment> {
             onChanged: (val) =>
                 setState(() => _searchQuery = val.toLowerCase()),
             decoration: InputDecoration(
-              hintText: 'Search users...',
-              prefixIcon: const Icon(
-                Icons.search,
-                color: AppColors.textSecondary,
-              ),
+              hintText: 'Search by username'.tr,
+              prefixIcon: Icon(Icons.search, color: AppColors.textSecondary),
               suffixIcon: _searchQuery.isNotEmpty
                   ? IconButton(
-                      icon: const Icon(
-                        Icons.clear,
-                        color: AppColors.textSecondary,
-                      ),
+                      icon: Icon(Icons.clear, color: AppColors.textSecondary),
                       onPressed: () {
                         _searchController.clear();
                         setState(() => _searchQuery = '');
@@ -163,7 +174,7 @@ class _UsersFragmentState extends State<UsersFragment> {
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
           child: StreamBuilder<List<FriendRequestModel>>(
-            stream: _firestoreService.streamReceivedRequests(_currentUid),
+            stream: _received,
             builder: (context, snapshot) {
               final pendingCount = snapshot.data?.length ?? 0;
 
@@ -190,9 +201,9 @@ class _UsersFragmentState extends State<UsersFragment> {
                         color: AppColors.primary,
                       ),
                       const SizedBox(width: 12),
-                      const Expanded(
+                      Expanded(
                         child: Text(
-                          'Friend Requests',
+                          'Friend Requests'.tr,
                           style: TextStyle(
                             fontWeight: FontWeight.w600,
                             color: AppColors.primary,
@@ -234,22 +245,22 @@ class _UsersFragmentState extends State<UsersFragment> {
         // ── Users List ──────────────────────────────────────────────────────
         Expanded(
           child: StreamBuilder<List<String>>(
-            stream: _firestoreService.streamFriendIds(_currentUid),
+            stream: _friendIds,
             builder: (context, friendSnap) {
               final friendIds = friendSnap.data ?? [];
 
               return StreamBuilder<List<FriendRequestModel>>(
-                stream: _firestoreService.streamReceivedRequests(_currentUid),
+                stream: _receivedForList,
                 builder: (context, receivedSnap) {
                   final receivedRequests = receivedSnap.data ?? [];
 
                   return StreamBuilder<List<FriendRequestModel>>(
-                    stream: _firestoreService.streamSentRequests(_currentUid),
+                    stream: _sent,
                     builder: (context, sentSnap) {
                       final sentRequests = sentSnap.data ?? [];
 
                       return StreamBuilder<List<UserModel>>(
-                        stream: _firestoreService.streamAllUsers(_currentUid),
+                        stream: _allUsers,
                         builder: (context, usersSnap) {
                           if (usersSnap.connectionState ==
                               ConnectionState.waiting) {
@@ -259,24 +270,65 @@ class _UsersFragmentState extends State<UsersFragment> {
                           }
 
                           if (usersSnap.hasError) {
-                            return const Center(
-                              child: Text('Something went wrong.'),
+                            return Center(
+                              child: Text('Something went wrong.'.tr),
                             );
                           }
 
                           var users = usersSnap.data ?? [];
 
+                          // Not searching: only people from the phone's
+                          // contacts and people you may know (friends of
+                          // friends). Anyone else is found by username.
+                          if (_searchQuery.trim().isEmpty) {
+                            return ListView(
+                              padding: EdgeInsets.only(
+                                bottom:
+                                    MediaQuery.paddingOf(context).bottom + 16,
+                              ),
+                              children: [
+                                const ContactsFriendsSection(),
+                                SuggestionsSection(
+                                  me: _currentUid,
+                                  friends: friendIds,
+                                  pending: {
+                                    for (final r in receivedRequests)
+                                      r.senderId,
+                                    for (final r in sentRequests) r.receiverId,
+                                  },
+                                ),
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(
+                                    24,
+                                    20,
+                                    24,
+                                    0,
+                                  ),
+                                  child: Text(
+                                    'Looking for someone else? Search their '
+                                            'username above, or scan their QR code.'
+                                        .tr,
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      color: AppColors.textSecondary,
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            );
+                          }
+
                           // Apply search filter
                           if (_searchQuery.isNotEmpty) {
                             users = users
                                 .where(
-                                  (u) =>
-                                      u.name.toLowerCase().contains(
-                                        _searchQuery,
-                                      ) ||
-                                      u.email.toLowerCase().contains(
-                                        _searchQuery,
-                                      ),
+                                  (u) => u.username.contains(
+                                    _searchQuery.trim().replaceFirst(
+                                      RegExp('^@'),
+                                      '',
+                                    ),
+                                  ),
                                 )
                                 .toList();
                           }
@@ -286,7 +338,7 @@ class _UsersFragmentState extends State<UsersFragment> {
                               child: Column(
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
-                                  const Icon(
+                                  Icon(
                                     Icons.search_off,
                                     size: 48,
                                     color: AppColors.textSecondary,
@@ -295,8 +347,8 @@ class _UsersFragmentState extends State<UsersFragment> {
                                   Text(
                                     _searchQuery.isNotEmpty
                                         ? 'No users match "$_searchQuery"'
-                                        : 'No users registered yet',
-                                    style: const TextStyle(
+                                        : 'No users registered yet'.tr,
+                                    style: TextStyle(
                                       color: AppColors.textSecondary,
                                     ),
                                   ),
@@ -306,9 +358,11 @@ class _UsersFragmentState extends State<UsersFragment> {
                           }
 
                           return ListView.separated(
+                            padding: EdgeInsets.only(
+                              bottom: MediaQuery.paddingOf(context).bottom + 16,
+                            ),
                             itemCount: users.length,
-                            separatorBuilder: (_, _) =>
-                                const Divider(height: 1, indent: 72),
+                            separatorBuilder: (_, _) => const SizedBox.shrink(),
                             itemBuilder: (context, index) {
                               final user = users[index];
                               final status = _resolveFriendStatus(
@@ -318,18 +372,22 @@ class _UsersFragmentState extends State<UsersFragment> {
                                 user.uid,
                               );
 
-                              return UserListTile(
-                                user: user,
-                                friendStatus: status,
-                                onTap: () {
-                                  Navigator.pushNamed(
-                                    context,
-                                    AppRoutes.otherUserProfile,
-                                    arguments: user.uid,
-                                  );
-                                },
-                                onActionPressed: () =>
-                                    _handleAction(user, status),
+                              return FadeSlideIn(
+                                key: ValueKey(user.uid),
+                                index: index,
+                                child: UserListTile(
+                                  user: user,
+                                  friendStatus: status,
+                                  onTap: () {
+                                    Navigator.pushNamed(
+                                      context,
+                                      AppRoutes.otherUserProfile,
+                                      arguments: user.uid,
+                                    );
+                                  },
+                                  onActionPressed: () =>
+                                      _handleAction(user, status),
+                                ),
                               );
                             },
                           );

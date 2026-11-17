@@ -1,47 +1,97 @@
+import 'app_settings.dart';
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
+import 'dart:ui' show IsolateNameServer;
+
 import 'package:amigos/config/app_routes.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import 'package:firebase_core/firebase_core.dart';
-import '../../firebase_options.dart';
-import 'dart:convert';
-import 'encryption_service.dart';
-import 'dart:io';
-import 'package:device_info_plus/device_info_plus.dart';
-import 'package:permission_handler/permission_handler.dart';
-import 'package:http/http.dart' as http;
-import '../screens/call/active_call_screen.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:amigos_native/amigos_native.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
-// Top-level handler for background messages (must be top-level function)
+import '../../firebase_options.dart';
+import '../models/message_model.dart';
+import '../screens/call/active_call_screen.dart';
+import 'chat_repository.dart';
+import 'notification_art.dart';
+import 'session_service.dart';
+import 'user_cache.dart';
+
+// ── Background entry points (must be top-level) ───────────────────────────────
+
+/// A freshly started isolate restores the signed-in user asynchronously, so
+/// `currentUser` is null for the first moments. Reading it straight away is
+/// what used to make pushes vanish (and replies fail) when the app was killed.
+Future<User?> _restoredUser() async {
+  final current = FirebaseAuth.instance.currentUser;
+  if (current != null) return current;
+  try {
+    return await FirebaseAuth.instance.authStateChanges().first.timeout(
+      const Duration(seconds: 5),
+    );
+  } catch (_) {
+    return FirebaseAuth.instance.currentUser;
+  }
+}
+
+Future<void> _ensureFirebase() async {
+  if (Firebase.apps.isEmpty) {
+    await Firebase.initializeApp(
+      options: DefaultFirebaseOptions.currentPlatform,
+    );
+  }
+}
+
+/// The app is still running (only minimized): its own isolate builds the
+/// notification. Messages are end-to-end encrypted and each one can be
+/// decrypted only once, so two isolates must never both try (that is what
+/// left notifications saying "New message").
+Future<bool> _handOverToApp(Map<String, dynamic> data) async {
+  final port = IsolateNameServer.lookupPortByName(NotificationService.appPort);
+  if (port == null) return false;
+  final reply = ReceivePort();
+  try {
+    port.send(<Object>[
+      {for (final e in data.entries) e.key: '${e.value}'},
+      reply.sendPort,
+    ]);
+    await reply.first.timeout(const Duration(seconds: 2));
+    return true;
+  } catch (_) {
+    // Registered by an app that is gone: do it here.
+    return false;
+  } finally {
+    reply.close();
+  }
+}
+
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
-  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
-  final user = FirebaseAuth.instance.currentUser;
-  if (user == null) return;
-
-  // Build a synthetic notification from data fields
-  await NotificationService.instance._showFromData(message.data);
+  WidgetsFlutterBinding.ensureInitialized();
+  if (await _handOverToApp(message.data)) return;
+  await _ensureFirebase();
+  if (await _restoredUser() == null) return;
+  await NotificationService.instance.handleBackgroundPush(message);
 }
 
 @pragma('vm:entry-point')
-void _backgroundNotificationHandler(NotificationResponse response) {
-  // Run async work in a zone
+Future<void> _backgroundNotificationHandler(
+  NotificationResponse response,
+) async {
   WidgetsFlutterBinding.ensureInitialized();
-  Future(() async {
-    if (Firebase.apps.isEmpty) {
-      await Firebase.initializeApp(
-        options: DefaultFirebaseOptions.currentPlatform,
-      );
-    }
-    if (response.actionId == 'reply') {
-      await NotificationService.instance._handleDirectReply(response);
-    } else if (response.actionId == 'end_call') {
-      NotificationService.instance._handleCallAction('end');
-    }
-  });
+  await _ensureFirebase();
+  if (await _restoredUser() == null) return;
+  await NotificationService.instance._handleAction(response, background: true);
 }
+
+// ── Service ───────────────────────────────────────────────────────────────────
 
 class NotificationService {
   NotificationService._();
@@ -49,508 +99,1277 @@ class NotificationService {
   static final GlobalKey<NavigatorState> navigatorKey =
       GlobalKey<NavigatorState>();
 
+  // One Android channel per kind, so each can be tuned (or silenced) in the
+  // system settings on its own.
+  static const String _chatChannel = 'amigos_messages';
+  static const String _groupChannel = 'amigos_group_messages';
+  static const String _socialChannel = 'amigos_channel'; // everything else
+  static const String _friendsChannel = 'amigos_friends';
+  static const String _storiesChannel = 'amigos_stories';
+  static const String _groupActivityChannel = 'amigos_group_activity';
+  static const String _missedCallChannel = 'amigos_missed_calls';
+  static const String _securityChannel = 'amigos_security';
+  static const String _incomingCallChannel = 'amigos_incoming_call';
+  static const String _downloadChannel = 'amigos_downloads';
+
+  /// White, transparent app logo (Android draws small icons as a mask).
+  static const String smallIcon = 'ic_notification';
+
+  /// (id, name, description) of the channel for each push type.
+  static const Map<String, (String, String, String)> _channels = {
+    'friendRequest': (
+      _friendsChannel,
+      'Friend requests',
+      'New and accepted friend requests',
+    ),
+    'friendRequestAccepted': (
+      _friendsChannel,
+      'Friend requests',
+      'New and accepted friend requests',
+    ),
+    'newStory': (
+      _storiesChannel,
+      'Stories',
+      'New stories and mentions from friends',
+    ),
+    'groupAdded': (
+      _groupActivityChannel,
+      'Group activity',
+      'When you are added to a group',
+    ),
+    'login_alert': (
+      _securityChannel,
+      'Security alerts',
+      'Sign-ins to your account on other phones',
+    ),
+  };
+  static const String _iosChatCategory = 'chat_message';
+  static const int _maxLines = 8;
+
+  /// Name of the running app's port (see [_handOverToApp]).
+  static const String appPort = 'amigos_app_push';
+
+  /// All chat notifications are bundled under one summary, like WhatsApp
+  /// ("5 messages from 2 chats").
+  static const String _chatGroupKey = 'com.chat.amigos.CHATS';
+  static final int _summaryId = _id('chat_summary');
+  ReceivePort? _appPort;
+
   final FirebaseMessaging _fcm = FirebaseMessaging.instance;
-  final FlutterLocalNotificationsPlugin _localNotifications =
+  final FlutterLocalNotificationsPlugin _local =
       FlutterLocalNotificationsPlugin();
 
-  // Track currently open chat — set this when ChatScreen opens/closes
+  bool _initialized = false;
+  StreamSubscription<String>? _tokenSub;
+
+  /// Conversation currently on screen — its notifications are suppressed.
   String? currentOpenChatId;
 
+  /// Holds the id of a call the user tapped "Answer" for on a notification.
+  /// The incoming-call screen (already showing, or about to be) picks it up
+  /// and connects without asking a second time.
+  final ValueNotifier<String?> answerCallRequest = ValueNotifier<String?>(null);
+
+  /// Navigation requested before the UI was ready (cold start from a tap).
+  Map<String, dynamic>? _pendingNavigation;
+
+  // ── Setup ──────────────────────────────────────────────────────────────────
+
+  /// Wires up plugins and channels. Does not prompt the user for anything —
+  /// see [requestPermission] — so it is safe to run before the first frame.
   Future<void> initialize() async {
-    await _fcm.requestPermission(alert: true, badge: true, sound: true);
+    if (_initialized) return;
+    _initialized = true;
 
-    // Android 13+ notification permission
-    if (Platform.isAndroid) {
-      final androidInfo = await DeviceInfoPlugin().androidInfo;
-      if (androidInfo.version.sdkInt >= 33) {
-        await Permission.notification.request();
-      }
-    }
-
-    const androidSettings = AndroidInitializationSettings(
-      '@mipmap/ic_launcher',
-    );
-    await _localNotifications.initialize(
-      InitializationSettings(android: androidSettings),
-      onDidReceiveNotificationResponse: (NotificationResponse response) {
-        switch (response.actionId) {
-          case 'reply':
-            _handleDirectReply(response);
-            break;
-          case 'mute_call':
-            _handleCallAction('mute');
-            break;
-          case 'speaker_call':
-            _handleCallAction('speaker');
-            break;
-          case 'end_call':
-            _handleCallAction('end');
-            break;
-          default:
-            _onNotificationTap(response);
-        }
-      },
+    await _local.initialize(
+      settings: InitializationSettings(
+        android: const AndroidInitializationSettings(smallIcon),
+        iOS: DarwinInitializationSettings(
+          requestAlertPermission: false,
+          requestBadgePermission: false,
+          requestSoundPermission: false,
+          notificationCategories: [
+            DarwinNotificationCategory(
+              _iosChatCategory,
+              actions: [
+                DarwinNotificationAction.text(
+                  'reply',
+                  'Reply',
+                  buttonTitle: 'Send',
+                  placeholder: 'Message',
+                ),
+                DarwinNotificationAction.plain(
+                  'voice_reply',
+                  'Voice reply',
+                  options: {DarwinNotificationActionOption.foreground},
+                ),
+                DarwinNotificationAction.plain('mark_read', 'Mark as read'),
+              ],
+            ),
+          ],
+        ),
+      ),
+      onDidReceiveNotificationResponse: (response) =>
+          _handleAction(response, background: false),
       onDidReceiveBackgroundNotificationResponse:
           _backgroundNotificationHandler,
     );
 
-    // Create all needed channels
-    final androidPlugin = _localNotifications
+    final android = _local
         .resolvePlatformSpecificImplementation<
           AndroidFlutterLocalNotificationsPlugin
         >();
+    if (android != null) {
+      await android.createNotificationChannel(
+        const AndroidNotificationChannel(
+          _chatChannel,
+          'Messages',
+          description: 'New messages from your chats',
+          importance: Importance.high,
+        ),
+      );
+      await android.createNotificationChannel(
+        const AndroidNotificationChannel(
+          _groupChannel,
+          'Group messages',
+          description: 'New messages in groups',
+          importance: Importance.high,
+        ),
+      );
+      for (final c in {..._channels.values}) {
+        await android.createNotificationChannel(
+          AndroidNotificationChannel(
+            c.$1,
+            c.$2,
+            description: c.$3,
+            importance: c.$1 == _securityChannel
+                ? Importance.high
+                : Importance.defaultImportance,
+          ),
+        );
+      }
+      await android.createNotificationChannel(
+        const AndroidNotificationChannel(
+          _downloadChannel,
+          'Downloads',
+          description: 'Progress of downloads, like the transcription model',
+          importance: Importance.low,
+          playSound: false,
+          enableVibration: false,
+        ),
+      );
+      await android.createNotificationChannel(
+        const AndroidNotificationChannel(
+          _missedCallChannel,
+          'Missed calls',
+          description: 'Calls you did not answer',
+          importance: Importance.high,
+        ),
+      );
+      await android.createNotificationChannel(
+        const AndroidNotificationChannel(
+          _socialChannel,
+          'Other',
+          description: 'Everything else',
+          importance: Importance.defaultImportance,
+        ),
+      );
+      await android.createNotificationChannel(
+        AndroidNotificationChannel(
+          _incomingCallChannel,
+          'Incoming calls',
+          description: 'Rings when someone calls you',
+          importance: Importance.max,
+          sound: const UriAndroidNotificationSound(
+            'content://settings/system/ringtone',
+          ),
+          audioAttributesUsage: AudioAttributesUsage.notificationRingtone,
+          vibrationPattern: Int64List.fromList([0, 800, 600, 800, 600, 800]),
+        ),
+      );
+      await android.createNotificationChannel(
+        const AndroidNotificationChannel(
+          'call_channel',
+          'Call controls',
+          description: 'Ongoing call',
+          importance: Importance.low,
+          enableVibration: false,
+          playSound: false,
+        ),
+      );
+    }
 
-    await androidPlugin?.createNotificationChannel(
-      const AndroidNotificationChannel(
-        'amigos_channel',
-        'Amigos Notifications',
-        description: 'Chat and social notifications',
-        importance: Importance.high,
-        enableVibration: true,
-        playSound: true,
-      ),
-    );
-
-    await androidPlugin?.createNotificationChannel(
-      const AndroidNotificationChannel(
-        'call_channel',
-        'Call Controls',
-        description: 'Active call notification',
-        importance: Importance.high,
-        enableVibration: false,
-      ),
-    );
-
-    // Set FCM foreground presentation
+    // iOS: we draw foreground notifications ourselves (so an open chat can
+    // stay quiet), therefore the system must not also show them.
     await _fcm.setForegroundNotificationPresentationOptions(
-      alert: true,
+      alert: false,
       badge: true,
-      sound: true,
+      sound: false,
     );
 
-    FirebaseMessaging.onMessage.listen(_handleForegroundMessage);
+    // Pushes the background isolate receives while this app is running are
+    // handed to it (see _handOverToApp).
+    if (Platform.isAndroid) {
+      _appPort?.close();
+      final port = ReceivePort();
+      _appPort = port;
+      IsolateNameServer.removePortNameMapping(appPort);
+      IsolateNameServer.registerPortWithName(port.sendPort, appPort);
+      port.listen((msg) {
+        if (msg is! List || msg.length != 2) return;
+        final reply = msg[1];
+        if (reply is SendPort) reply.send(true);
+        final data = Map<String, dynamic>.from(msg[0] as Map);
+        unawaited(_handleHandedOver(data));
+      });
+    }
+    unawaited(NotificationArt.tidy());
+
+    FirebaseMessaging.onMessage.listen(_handleForegroundPush);
     FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
-    FirebaseMessaging.onMessageOpenedApp.listen(_handleNotificationTap);
-  }
-
-  Future<void> _handleForegroundMessage(RemoteMessage message) async {
-    final user = FirebaseAuth.instance.currentUser;
-    if (user == null) return;
-
-    final chatId = message.data['chatId'] ?? '';
-    final groupId = message.data['groupId'] ?? '';
-    final openId = currentOpenChatId;
-    if (openId != null && (openId == chatId || openId == groupId)) return;
-
-    await _showFromData(message.data);
-  }
-
-  Future<void> _showFromData(Map<String, dynamic> data) async {
-    final title = data['_title'] ?? '';
-    final body = data['_body'] ?? '';
-    final imageUrl = data['_imageUrl'] ?? '';
-    if (title.isEmpty) return;
-
-    final type = data['type'] ?? '';
-    final fromUserId = data['fromUserId'] ?? '';
-    final chatId = data['chatId'] ?? data['groupId'] ?? '';
-    final isChat = type == 'message' || type == 'groupMessage';
-    final notifId = '${fromUserId}_$type'.hashCode.abs() % 100000;
-
-    BigPictureStyleInformation? bigPicture;
-    if (imageUrl.isNotEmpty) {
-      try {
-        final response = await http
-            .get(Uri.parse(imageUrl))
-            .timeout(const Duration(seconds: 5));
-        if (response.statusCode == 200) {
-          bigPicture = BigPictureStyleInformation(
-            ByteArrayAndroidBitmap(response.bodyBytes),
-            contentTitle: title,
-            summaryText: body,
-          );
-        }
-      } catch (_) {}
-    }
-
-    final androidDetails = AndroidNotificationDetails(
-      'amigos_channel',
-      'Amigos Notifications',
-      importance: Importance.high,
-      priority: Priority.high,
-      icon: '@mipmap/ic_launcher',
-      groupKey: chatId.isNotEmpty ? 'chat_$chatId' : null,
-      tag: fromUserId,
-      styleInformation: bigPicture,
-      actions: isChat
-          ? [
-              const AndroidNotificationAction(
-                'reply',
-                'Reply',
-                inputs: [
-                  AndroidNotificationActionInput(label: 'Type a message...'),
-                ],
-                showsUserInterface: false,
-                cancelNotification: false,
-              ),
-            ]
-          : null,
+    FirebaseMessaging.onMessageOpenedApp.listen(
+      (message) => _navigate(message.data),
     );
 
-    _localNotifications.show(
-      notifId,
-      title,
-      body,
-      NotificationDetails(android: androidDetails),
-      payload: _buildPayload(data),
-    );
-  }
-
-  Future<void> showLocalNotification(RemoteMessage message) async {
-    final user = FirebaseAuth.instance.currentUser;
-    if (user == null) return;
-
-    final notification = message.notification;
-    if (notification == null) return;
-
-    final type = message.data['type'] ?? '';
-    final fromUserId = message.data['fromUserId'] ?? '';
-    final chatId = message.data['chatId'] ?? message.data['groupId'] ?? '';
-    final isChat = type == 'message' || type == 'groupMessage';
-
-    final notifId = '${fromUserId}_$type'.hashCode.abs() % 100000;
-
-    // Download image for notification if available
-    BigPictureStyleInformation? bigPicture;
-    final imageUrl = message.notification?.android?.imageUrl ?? '';
-    if (imageUrl.isNotEmpty) {
-      try {
-        final response = await http
-            .get(Uri.parse(imageUrl))
-            .timeout(const Duration(seconds: 5));
-        if (response.statusCode == 200) {
-          bigPicture = BigPictureStyleInformation(
-            ByteArrayAndroidBitmap(response.bodyBytes),
-            contentTitle: notification.title,
-            summaryText: notification.body,
-          );
-        }
-      } catch (_) {}
-    }
-
-    final androidDetails = AndroidNotificationDetails(
-      'amigos_channel',
-      'Amigos Notifications',
-      importance: Importance.high,
-      priority: Priority.high,
-      icon: '@mipmap/ic_launcher',
-      groupKey: chatId.isNotEmpty ? 'chat_$chatId' : null,
-      tag: fromUserId,
-      styleInformation: bigPicture,
-      actions: isChat
-          ? [
-              const AndroidNotificationAction(
-                'reply',
-                'Reply',
-                inputs: [
-                  AndroidNotificationActionInput(label: 'Type a message...'),
-                ],
-                showsUserInterface: false,
-                cancelNotification: false,
-              ),
-            ]
-          : null,
-    );
-
-    _localNotifications.show(
-      notifId,
-      notification.title,
-      notification.body,
-      NotificationDetails(android: androidDetails),
-      payload: _buildPayload(message.data),
-    );
-  }
-
-  Future<void> _handleDirectReply(NotificationResponse response) async {
-    final replyText = response.input?.trim();
-    if (replyText == null || replyText.isEmpty) return;
-    final payload = response.payload;
-    if (payload == null || payload.isEmpty) return;
-
-    debugPrint('=== Reply: starting ===');
-
+    // Cold start: the app was launched by tapping a notification.
     try {
-      if (Firebase.apps.isEmpty) {
-        await Firebase.initializeApp(
-            options: DefaultFirebaseOptions.currentPlatform);
-      }
-
-      final currentUser = FirebaseAuth.instance.currentUser;
-      if (currentUser == null) {
-        debugPrint('Reply: ABORT — no user');
-        return;
-      }
-
-      // Force token refresh to ensure Firestore auth works
-      await currentUser.getIdToken(true);
-      debugPrint('Reply: token refreshed, uid=${currentUser.uid}');
-
-      final myUid = currentUser.uid;
-      final data = jsonDecode(payload) as Map<String, dynamic>;
-      final type = data['type'] ?? '';
-      final fromUserId = data['fromUserId'] ?? '';
-      final payloadChatId = data['chatId'] ?? '';
-      final groupId = data['groupId'] ?? '';
-
-      debugPrint('Reply: type=$type from=$fromUserId chatId=$payloadChatId');
-
-      final db = FirebaseFirestore.instance;
-
-      if (type == 'message' && fromUserId.isNotEmpty) {
-        // ── Use chatId from payload directly ──────────────────────────
-        String chatId = payloadChatId;
-        if (chatId.isEmpty) {
-          final found = await _findChatId(db, myUid, fromUserId);
-          if (found == null) {
-            debugPrint('Reply: ABORT — chat not found');
-            return;
-          }
-          chatId = found;
+      final launch = await _local.getNotificationAppLaunchDetails();
+      final response = launch?.notificationResponse;
+      if (launch?.didNotificationLaunchApp == true && response != null) {
+        if (response.actionId == 'answer_call') {
+          answerCallRequest.value =
+              _decode(response.payload)['callId'] as String?;
+        } else {
+          _pendingNavigation = _decode(response.payload);
         }
-        debugPrint('Reply: chatId=$chatId');
-
-        final chatKey = EncryptionService.deriveChatKey(myUid, fromUserId);
-        final encrypted = EncryptionService.encrypt(replyText, chatKey);
-
-        // Write message first
-        final msgRef = await db
-            .collection('messages')
-            .doc(chatId)
-            .collection('msgs')
-            .add({
-          'senderId': myUid,
-          'content': encrypted,
-          'type': 'text',
-          'timestamp': FieldValue.serverTimestamp(),
-          'isRead': false,
-        });
-        debugPrint('Reply: message written: ${msgRef.id}');
-
-        // Update chat metadata (separate update, not set+merge)
-        await db.collection('chats').doc(chatId).update({
-          'lastMessage': encrypted,
-          'lastMessageTime': FieldValue.serverTimestamp(),
-          'lastMessageSenderId': myUid,
-          'unreadCount.$fromUserId': FieldValue.increment(1),
-        });
-        debugPrint('Reply: chat updated');
-
-      } else if (type == 'groupMessage' && groupId.isNotEmpty) {
-        final groupDoc = await db.collection('groups').doc(groupId).get();
-        if (!groupDoc.exists) {
-          debugPrint('Reply: ABORT — group not found');
-          return;
-        }
-        final members =
-        List<String>.from(groupDoc.data()?['members'] ?? []);
-        final groupKey = EncryptionService.deriveGroupKey(groupId);
-        final encrypted = EncryptionService.encrypt(replyText, groupKey);
-
-        final msgRef = await db
-            .collection('groupMessages')
-            .doc(groupId)
-            .collection('msgs')
-            .add({
-          'senderId': myUid,
-          'content': encrypted,
-          'type': 'text',
-          'timestamp': FieldValue.serverTimestamp(),
-          'isRead': false,
-        });
-        debugPrint('Reply: group message written: ${msgRef.id}');
-
-        final unread = <String, dynamic>{};
-        for (final uid in members) {
-          if (uid != myUid) unread['unreadCount.$uid'] = FieldValue.increment(1);
-        }
-
-        await db.collection('groups').doc(groupId).update({
-          'lastMessage': encrypted,
-          'lastMessageTime': FieldValue.serverTimestamp(),
-          'lastMessageSenderId': myUid,
-          ...unread,
-        });
-        debugPrint('Reply: group updated');
+      } else {
+        final initial = await _fcm.getInitialMessage();
+        if (initial != null) _pendingNavigation = initial.data;
       }
-
-      final notifId = '${fromUserId}_$type'.hashCode.abs() % 100000;
-      await _localNotifications.cancel(notifId);
-      debugPrint('=== Reply: SUCCESS ===');
-
-    } catch (e, st) {
-      debugPrint('=== Reply: FAILED: $e ===\n$st');
-    }
-  }
-
-  Future<String?> _findChatId(
-    FirebaseFirestore db,
-    String uid1,
-    String uid2,
-  ) async {
-    try {
-      final snap = await db
-          .collection('chats')
-          .where('participants', arrayContains: uid1)
-          .get();
-
-      for (final doc in snap.docs) {
-        final parts = List<String>.from(doc.data()['participants'] ?? []);
-        if (parts.contains(uid2)) {
-          debugPrint('Reply: chat found: ${doc.id}');
-          return doc.id;
-        }
-      }
-      debugPrint('Reply: no chat found between $uid1 and $uid2');
-      return null;
-    } catch (e) {
-      debugPrint('Reply: _findChatId error: $e');
-      return null;
-    }
-  }
-
-  String _buildPayload(Map<String, dynamic> data) {
-    // Encode all needed navigation data as JSON
-    return jsonEncode({
-      'type': data['type'] ?? '',
-      'chatId': data['chatId'] ?? '',
-      'groupId': data['groupId'] ?? '',
-      'fromUserId': data['fromUserId'] ?? '',
-      'postId': data['postId'] ?? '',
-      'callId': data['callId'] ?? '',
-    });
-  }
-
-  void _onNotificationTap(NotificationResponse response) {
-    final payload = response.payload;
-    if (payload == null || payload.isEmpty) return;
-
-    try {
-      final data = jsonDecode(payload) as Map<String, dynamic>;
-      _handleNavigation(data);
     } catch (_) {}
   }
 
-  void _handleNotificationTap(RemoteMessage message) {
-    _handleNavigation(message.data);
+  /// Asks for notification permission (Android 13+, iOS). Call once the UI is
+  /// up, not before the first frame.
+  Future<void> requestPermission() async {
+    try {
+      if (Platform.isAndroid) {
+        final android = _local
+            .resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin
+            >();
+        await android?.requestNotificationsPermission();
+      } else {
+        await _fcm.requestPermission(alert: true, badge: true, sound: true);
+      }
+    } catch (_) {}
   }
 
-  void _handleNavigation(Map<String, dynamic> data) {
-    final context = navigatorKey.currentContext;
-    if (context == null) return;
+  /// Runs any navigation that was requested before the navigator existed.
+  void handlePendingNavigation() {
+    final data = _pendingNavigation;
+    if (data == null) return;
+    _pendingNavigation = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _navigate(data));
+  }
 
-    final type = data['type'] ?? '';
-    final fromUserId = data['fromUserId'] ?? '';
-    final groupId = data['groupId'] ?? '';
-    final postId = data['postId'] ?? '';
+  // ── Download progress ──────────────────────────────────────────────────────
+
+  /// Progress of the voice transcription model download: [percent] while it
+  /// runs, then a short "ready" (or "failed") note.
+  Future<void> showDownloadProgress(
+    int? percent, {
+    bool done = false,
+    bool failed = false,
+  }) async {
+    final id = _id('download_whisper');
+    try {
+      if (done || failed) {
+        await _local.cancel(id: id);
+        if (failed) {
+          await _local.show(
+            id: id,
+            title: 'Transcription download failed',
+            body: 'Check your connection and tap Transcribe again.',
+            notificationDetails: const NotificationDetails(
+              android: AndroidNotificationDetails(
+                _downloadChannel,
+                'Downloads',
+                importance: Importance.low,
+                icon: smallIcon,
+              ),
+            ),
+          );
+        }
+        return;
+      }
+      await _local.show(
+        id: id,
+        title: 'Downloading voice transcription',
+        body: '${percent ?? 0}%',
+        notificationDetails: NotificationDetails(
+          android: AndroidNotificationDetails(
+            _downloadChannel,
+            'Downloads',
+            importance: Importance.low,
+            priority: Priority.low,
+            icon: smallIcon,
+            showProgress: true,
+            maxProgress: 100,
+            progress: percent ?? 0,
+            indeterminate: percent == null,
+            onlyAlertOnce: true,
+            ongoing: true,
+            autoCancel: false,
+            playSound: false,
+            enableVibration: false,
+          ),
+        ),
+      );
+    } catch (_) {}
+  }
+
+  // ── Stable ids ─────────────────────────────────────────────────────────────
+
+  /// FNV-1a. `String.hashCode` is not guaranteed to match between isolates or
+  /// app versions, and the background isolate must cancel what the UI showed.
+  static int _id(String key) {
+    var hash = 0x811c9dc5;
+    for (final unit in key.codeUnits) {
+      hash ^= unit;
+      hash = (hash * 0x01000193) & 0x7fffffff;
+    }
+    return hash;
+  }
+
+  static int _convNotificationId(String convId) => _id('conv_$convId');
+  static int _callNotificationId(String callId) => _id('call_$callId');
+
+  static String _convIdOf(Map<String, dynamic> data) {
+    final group = (data['groupId'] ?? '').toString();
+    if (group.isNotEmpty) return group;
+    return (data['chatId'] ?? '').toString();
+  }
+
+  static Map<String, dynamic> _decode(String? payload) {
+    if (payload == null || payload.isEmpty) return const {};
+    try {
+      return Map<String, dynamic>.from(jsonDecode(payload) as Map);
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  String _payload(Map<String, dynamic> data) => jsonEncode({
+    'type': data['type'] ?? '',
+    'chatId': data['chatId'] ?? '',
+    'groupId': data['groupId'] ?? '',
+    'fromUserId': data['fromUserId'] ?? '',
+    'postId': data['postId'] ?? '',
+    'callId': data['callId'] ?? '',
+    'senderName': data['senderName'] ?? '',
+    'groupName': data['groupName'] ?? '',
+  });
+
+  // ── Incoming pushes ────────────────────────────────────────────────────────
+
+  Future<void> _handleForegroundPush(RemoteMessage message) async {
+    if (FirebaseAuth.instance.currentUser == null) return;
+    final data = message.data;
+    final type = (data['type'] ?? '').toString();
+
+    // Another phone signed in: this one logs out straight away.
+    if (type == 'login_alert') unawaited(SessionService.checkNow());
+
+    // The in-app call screen is already driven by Firestore.
+    if (type == 'incoming_call') return;
+    if (type == 'call_ended') {
+      await _onCallEnded(data);
+      return;
+    }
+
+    final convId = _convIdOf(data);
+    if (convId.isNotEmpty && convId == currentOpenChatId) return;
+    await _show(await _withDecryptedPreview(data));
+  }
+
+  /// A push the background isolate passed to this (running) app. In the
+  /// foreground it is handled like any foreground push; minimized, it is
+  /// shown even for the chat left open on screen.
+  Future<void> _handleHandedOver(Map<String, dynamic> data) async {
+    if (FirebaseAuth.instance.currentUser == null) return;
+    final resumed =
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    if (resumed) {
+      await _handleForegroundPush(RemoteMessage(data: data));
+      return;
+    }
+    if ((data['type'] ?? '') == 'call_ended') {
+      await _onCallEnded(data);
+      return;
+    }
+    if ((data['type'] ?? '') == 'login_alert') {
+      unawaited(SessionService.checkNow());
+    }
+    await _show(await _withDecryptedPreview(data));
+  }
+
+  /// Called from the FCM background isolate.
+  Future<void> handleBackgroundPush(RemoteMessage message) async {
+    final data = message.data;
+    final type = (data['type'] ?? '').toString();
+
+    if (type == 'call_ended') {
+      await _onCallEnded(data);
+      return;
+    }
+
+    // Messages are end-to-end encrypted, so the push itself carries no text.
+    // Like WhatsApp, the phone fetches and decrypts the message first (which
+    // also stores it for offline use and gives the sender the delivered
+    // tick), then shows what it says.
+    final resolved = await _withDecryptedPreview(data);
+
+    // iOS displays the push's own alert while in the background, so only
+    // Android needs us to draw the notification.
+    if (!Platform.isIOS) await _show(resolved);
+  }
+
+  /// For chat pushes: pull the message onto the device and put its real
+  /// text into the notification data.
+  Future<Map<String, dynamic>> _withDecryptedPreview(
+    Map<String, dynamic> data,
+  ) async {
+    final type = (data['type'] ?? '').toString();
+    if (type != 'message' && type != 'groupMessage') return data;
+    final convId = _convIdOf(data);
+    if (convId.isEmpty) return data;
+
+    final repo = ChatRepository.instance;
+    try {
+      await repo
+          .syncOnce(convId, type == 'groupMessage')
+          .timeout(const Duration(seconds: 12));
+    } catch (_) {}
+    // The message may still be on its way through decryption (a moment on
+    // a slow phone): wait for the real text rather than show a placeholder.
+    final id = (data['messageId'] ?? '').toString();
+    if (id.isEmpty) return data;
+    for (var i = 0; i < 20; i++) {
+      try {
+        final message = await repo.getMessage(id);
+        if (message != null && !message.isUndecryptable) {
+          return {...data, '_body': message.preview};
+        }
+      } catch (_) {}
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
+    return data;
+  }
+
+  Future<void> _show(Map<String, dynamic> data) async {
+    final type = (data['type'] ?? '').toString();
+
+    // Muted chats and blocked people never notify. (Read from disk: this may
+    // be running in the push isolate.)
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid != null) {
+      final settings = AppSettings.instance;
+      await settings.reloadForBackground(uid);
+      final convId = _convIdOf(data);
+      final from = (data['fromUserId'] ?? data['callerId'] ?? '').toString();
+      if (convId.isNotEmpty && settings.muted.contains(convId)) return;
+      if (data['isGroup'] != 'true' &&
+          type != 'groupMessage' &&
+          settings.blocked.contains(from)) {
+        return;
+      }
+    }
+    switch (type) {
+      case 'message':
+      case 'groupMessage':
+        await _showChat(data);
+      case 'incoming_call':
+        await _showIncomingCall(data);
+      default:
+        await _showSocial(data);
+    }
+  }
+
+  // ── Chat notifications (conversation style, stacking, reply) ───────────────
+
+  Future<List<Map<String, dynamic>>> _lines(String convId) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload(); // another isolate may have written since
+    final raw = prefs.getString('notif_lines_$convId');
+    if (raw == null) return [];
+    try {
+      return (jsonDecode(raw) as List)
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> _saveLines(
+    String convId,
+    List<Map<String, dynamic>> lines,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    final trimmed = lines.length > _maxLines
+        ? lines.sublist(lines.length - _maxLines)
+        : lines;
+    await prefs.setString('notif_lines_$convId', jsonEncode(trimmed));
+  }
+
+  Future<void> _showChat(Map<String, dynamic> data) async {
+    final convId = _convIdOf(data);
+    if (convId.isEmpty) return;
+    final isGroup = data['type'] == 'groupMessage';
+    final senderUid = (data['fromUserId'] ?? '').toString();
+    final messageId = (data['messageId'] ?? '').toString();
+    final title = (data['_title'] ?? '').toString();
+    final groupName = (data['groupName'] ?? '').toString();
+    // Locked chats: the notification says something arrived, never what.
+    final locked = AppSettings.instance.locked.contains(convId);
+
+    MessageModel? message;
+    if (messageId.isNotEmpty) {
+      try {
+        message = await ChatRepository.instance.getMessage(messageId);
+        if (message != null && message.isUndecryptable) message = null;
+      } catch (_) {}
+    }
+
+    // Who sent it: the name and photo as the app shows them.
+    final profile = senderUid.isEmpty
+        ? null
+        : await UserCache.instance
+              .get(senderUid)
+              .timeout(const Duration(seconds: 6), onTimeout: () => null)
+              .catchError((Object _) => null);
+    final senderName = (profile?.name.isNotEmpty ?? false)
+        ? profile!.name
+        : ((data['senderName'] ?? '').toString().isNotEmpty
+              ? data['senderName'].toString()
+              : title);
+    final senderAvatar = locked
+        ? null
+        : await NotificationArt.avatar(profile?.profilePic);
+
+    var text = locked
+        ? 'New message'
+        : (message == null
+              ? (data['_body'] ?? '').toString()
+              : _describe(message, isGroup));
+    if (text.isEmpty) text = 'New message';
+    final picture = locked || message == null
+        ? null
+        : await NotificationArt.preview(message);
+
+    // The conversation's own picture: the person, or the group's photo.
+    String? convAvatar = senderAvatar;
+    var convTitle = senderName;
+    if (isGroup) {
+      convTitle = groupName.isNotEmpty ? groupName : title;
+      convAvatar = null;
+      if (!locked) {
+        try {
+          final group = await FirebaseFirestore.instance
+              .collection('groups')
+              .doc(convId)
+              .get()
+              .timeout(const Duration(seconds: 6));
+          final name = (group.data()?['name'] ?? '').toString();
+          if (name.isNotEmpty) convTitle = name;
+          convAvatar = await NotificationArt.avatar(
+            group.data()?['image'] as String?,
+          );
+        } catch (_) {}
+      }
+    }
+    if (convTitle.isEmpty) convTitle = 'Amigos';
+
+    final lines = await _lines(convId);
+    // The same push can arrive twice (retries): one line per message.
+    if (messageId.isNotEmpty && lines.any((l) => l['id'] == messageId)) {
+      return;
+    }
+    lines.add({
+      'id': messageId,
+      's': senderName,
+      'k': senderUid,
+      'i': ?senderAvatar,
+      't': text,
+      'pic': ?picture,
+      'ts': message?.clientTs ?? DateTime.now().millisecondsSinceEpoch,
+      'me': false,
+    });
+    await _saveLines(convId, lines);
+    await _saveMeta(convId, convTitle, convAvatar);
+    await _postChat(
+      convId: convId,
+      isGroup: isGroup,
+      title: convTitle,
+      avatar: convAvatar,
+      lines: lines,
+      payload: _payload(data),
+      silent: false,
+    );
+  }
+
+  /// What a message says in a notification: its text, or for media
+  /// "📷 Sent you a photo" (in groups, "📷 Sent a photo"), like WhatsApp.
+  static String _describe(MessageModel m, bool isGroup) {
+    if (m.isDeleted || m.type == MessageType.text) return m.preview;
+    final you = isGroup ? '' : ' you';
+    final once = m.extra['vo'] == true;
+    final caption = m.content.trim();
+    if (!once && caption.isNotEmpty) {
+      if (m.type == MessageType.image) return '📷 $caption';
+      if (m.type == MessageType.video) return '🎥 $caption';
+    }
+    return switch (m.type) {
+      MessageType.image =>
+        once ? '📷 Sent$you a view once photo' : '📷 Sent$you a photo',
+      MessageType.video =>
+        once ? '🎥 Sent$you a view once video' : '🎥 Sent$you a video',
+      MessageType.gif => '🎞 Sent$you a GIF',
+      MessageType.sticker => '😊 Sent$you a sticker',
+      MessageType.audio => '🎤 Sent$you a voice message',
+      MessageType.file => '📄 Sent$you ${m.extra['name'] ?? 'a document'}',
+      MessageType.location => '📍 Sent$you a location',
+      MessageType.contact => '👤 Sent$you a contact',
+      MessageType.poll => '📊 ${m.extra['q'] ?? 'Poll'}',
+      _ => m.preview,
+    };
+  }
+
+  Future<void> _saveMeta(String convId, String title, String? avatar) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'notif_meta_$convId',
+      jsonEncode({'title': title, 'avatar': avatar}),
+    );
+    final active = prefs.getStringList('notif_active') ?? <String>[];
+    if (!active.contains(convId)) {
+      await prefs.setStringList('notif_active', [...active, convId]);
+    }
+  }
+
+  Future<({String title, String? avatar})?> _meta(String convId) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.reload();
+    final raw = prefs.getString('notif_meta_$convId');
+    if (raw == null) return null;
+    try {
+      final m = jsonDecode(raw) as Map;
+      return (
+        title: (m['title'] ?? '').toString(),
+        avatar: m['avatar'] as String?,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Person _personOf(Map<String, dynamic> l) {
+    final name = (l['s'] ?? '').toString();
+    final icon = l['i'] as String?;
+    return Person(
+      name: name,
+      key: (l['k'] ?? name).toString(),
+      icon: icon != null && File(icon).existsSync()
+          ? BitmapFilePathAndroidIcon(icon)
+          : null,
+      important: true,
+    );
+  }
+
+  Future<void> _postChat({
+    required String convId,
+    required bool isGroup,
+    required String title,
+    required String? avatar,
+    required List<Map<String, dynamic>> lines,
+    required String payload,
+    required bool silent,
+  }) async {
+    if (lines.isEmpty) return;
+    const me = Person(name: 'You', key: 'me');
+    final last = lines.last;
+    final unread = lines.where((l) => l['me'] != true).length;
+    final hasAvatar = avatar != null && File(avatar).existsSync();
+    // The newest message is a photo / video / sticker: shown big when the
+    // notification is expanded (its text stays in the collapsed view).
+    final pic = last['me'] == true ? null : last['pic'] as String?;
+    final picture = pic != null && File(pic).existsSync() ? pic : null;
+
+    // A conversation shortcut makes Android 11+ show it as a conversation:
+    // the person's photo in place of the app icon, like WhatsApp.
+    final asConversation = await AmigosNative.pushConversation(
+      id: convId,
+      name: title,
+      iconPath: hasAvatar ? avatar : null,
+    );
+
+    final android = AndroidNotificationDetails(
+      isGroup ? _groupChannel : _chatChannel,
+      isGroup ? 'Group messages' : 'Messages',
+      channelDescription: isGroup
+          ? 'New messages in groups'
+          : 'New messages from your chats',
+      importance: Importance.high,
+      priority: Priority.high,
+      icon: smallIcon,
+      largeIcon: hasAvatar ? FilePathAndroidBitmap(avatar) : null,
+      shortcutId: asConversation ? convId : null,
+      category: AndroidNotificationCategory.message,
+      groupKey: _chatGroupKey,
+      onlyAlertOnce: silent,
+      playSound: !silent,
+      enableVibration: !silent,
+      number: unread,
+      color: const Color(0xFF6C63FF),
+      when: (last['ts'] as num).toInt(),
+      showWhen: true,
+      styleInformation: picture != null
+          ? BigPictureStyleInformation(
+              FilePathAndroidBitmap(picture),
+              largeIcon: hasAvatar ? FilePathAndroidBitmap(avatar) : null,
+              contentTitle: title,
+              summaryText: isGroup
+                  ? '${last['s']}: ${last['t']}'
+                  : '${last['t']}',
+              hideExpandedLargeIcon: true,
+            )
+          : MessagingStyleInformation(
+              me,
+              conversationTitle: isGroup ? title : null,
+              groupConversation: isGroup,
+              messages: [
+                for (final l in lines)
+                  Message(
+                    (l['t'] ?? '').toString(),
+                    DateTime.fromMillisecondsSinceEpoch(
+                      (l['ts'] as num).toInt(),
+                    ),
+                    l['me'] == true ? null : _personOf(l),
+                  ),
+              ],
+            ),
+      // Shown when the notification is expanded (Android hides buttons in
+      // the collapsed view).
+      actions: const [
+        AndroidNotificationAction(
+          'mark_read',
+          'Mark as read',
+          showsUserInterface: false,
+          cancelNotification: true,
+        ),
+        AndroidNotificationAction(
+          'reply',
+          'Reply',
+          inputs: [AndroidNotificationActionInput(label: 'Message')],
+          showsUserInterface: false,
+          cancelNotification: false,
+          allowGeneratedReplies: true,
+        ),
+      ],
+    );
+
+    await _local.show(
+      id: _convNotificationId(convId),
+      title: title,
+      body: last['me'] == true
+          ? 'You: ${last['t']}'
+          : (isGroup ? '${last['s']}: ${last['t']}' : '${last['t']}'),
+      notificationDetails: NotificationDetails(
+        android: android,
+        iOS: DarwinNotificationDetails(
+          categoryIdentifier: _iosChatCategory,
+          threadIdentifier: convId,
+          presentSound: !silent,
+        ),
+      ),
+      payload: payload,
+    );
+    await _updateSummary();
+  }
+
+  /// "5 messages from 2 chats" above the chat notifications (Android
+  /// bundles them under it). Removed when one chat or none is left.
+  Future<void> _updateSummary() async {
+    if (!Platform.isAndroid) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      final active = prefs.getStringList('notif_active') ?? <String>[];
+      final rows = <String>[];
+      var total = 0;
+      final live = <String>[];
+      for (final convId in active) {
+        final lines = await _lines(convId);
+        final unread = lines.where((l) => l['me'] != true).toList();
+        if (unread.isEmpty) continue;
+        live.add(convId);
+        total += unread.length;
+        final meta = await _meta(convId);
+        rows.add('${meta?.title ?? ''}: ${unread.last['t'] ?? ''}');
+      }
+      if (live.length != active.length) {
+        await prefs.setStringList('notif_active', live);
+      }
+      if (live.length < 2) {
+        await _local.cancel(id: _summaryId);
+        return;
+      }
+      final summary =
+          '$total ${total == 1 ? 'message' : 'messages'} from ${live.length} chats';
+      await _local.show(
+        id: _summaryId,
+        title: 'Amigos',
+        body: summary,
+        notificationDetails: NotificationDetails(
+          android: AndroidNotificationDetails(
+            _chatChannel,
+            'Messages',
+            channelDescription: 'New messages from your chats',
+            icon: smallIcon,
+            color: const Color(0xFF6C63FF),
+            groupKey: _chatGroupKey,
+            setAsGroupSummary: true,
+            groupAlertBehavior: GroupAlertBehavior.children,
+            onlyAlertOnce: true,
+            playSound: false,
+            enableVibration: false,
+            styleInformation: InboxStyleInformation(
+              rows.reversed.take(6).toList(),
+              summaryText: summary,
+            ),
+          ),
+        ),
+      );
+    } catch (_) {}
+  }
+
+  /// Removes a conversation's notification and its stacked history
+  /// (called when the chat is opened).
+  Future<void> clearConversationNotifications(String convId) async {
+    try {
+      await _local.cancel(id: _convNotificationId(convId));
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('notif_lines_$convId');
+      await prefs.remove('notif_meta_$convId');
+      final active = prefs.getStringList('notif_active') ?? <String>[];
+      if (active.remove(convId)) {
+        await prefs.setStringList('notif_active', active);
+      }
+    } catch (_) {}
+    await _updateSummary();
+  }
+
+  // ── Reply / mark-as-read straight from the notification ────────────────────
+
+  Future<void> _handleAction(
+    NotificationResponse response, {
+    required bool background,
+  }) async {
+    switch (response.actionId) {
+      case 'reply':
+        await _reply(response);
+      case 'mark_read':
+        await _markRead(response);
+      case 'decline_call':
+        await _declineCall(response);
+      case 'answer_call':
+        answerCallRequest.value =
+            _decode(response.payload)['callId'] as String?;
+      case 'mute_call':
+        ActiveCallScreenState.activeInstance?.toggleMute();
+      case 'speaker_call':
+        ActiveCallScreenState.activeInstance?.toggleSpeaker();
+      case 'end_call':
+        ActiveCallScreenState.activeInstance?.handleEnd();
+      case 'voice_reply':
+        // Recording needs the app (microphone): open the chat with the
+        // recorder already running.
+        final data = _decode(response.payload);
+        final group = data['type'] == 'groupMessage';
+        final id = (group ? data['groupId'] : data['fromUserId'] ?? '')
+            .toString();
+        if (id.isNotEmpty) {
+          navigatorKey.currentState?.pushNamed(
+            group ? AppRoutes.groupChat : AppRoutes.chat,
+            arguments: group
+                ? {'groupId': id, 'recordVoice': true}
+                : {'otherUid': id, 'recordVoice': true},
+          );
+        }
+      case 'call_back':
+        final data = _decode(response.payload);
+        final uid = (data['fromUserId'] ?? '').toString();
+        if (uid.isNotEmpty) {
+          navigatorKey.currentState?.pushNamed(
+            AppRoutes.chat,
+            arguments: {
+              'otherUid': uid,
+              'startCall': (data['callType'] ?? 'voice').toString(),
+            },
+          );
+        }
+      default:
+        if (!background) _navigate(_decode(response.payload));
+    }
+  }
+
+  Future<void> _reply(NotificationResponse response) async {
+    final text = response.input?.trim();
+    final data = _decode(response.payload);
+    final convId = _convIdOf(data);
+    if (text == null || text.isEmpty || convId.isEmpty) return;
+
+    final isGroup = data['type'] == 'groupMessage';
+    final title = isGroup
+        ? (data['groupName'] ?? '').toString()
+        : (data['senderName'] ?? '').toString();
+
+    try {
+      final user = await _restoredUser();
+      if (user == null) throw StateError('signed out');
+
+      List<String> recipients;
+      if (isGroup) {
+        final group = await FirebaseFirestore.instance
+            .collection('groups')
+            .doc(convId)
+            .get();
+        if (!group.exists) throw StateError('group missing');
+        recipients = List<String>.from(group.data()?['members'] ?? const [])
+          ..remove(user.uid);
+      } else {
+        final from = (data['fromUserId'] ?? '').toString();
+        recipients = [
+          if (from.isNotEmpty)
+            from
+          else
+            ...convId.split('_').where((u) => u != user.uid),
+        ];
+      }
+      if (recipients.isEmpty) throw StateError('no recipients');
+
+      final repo = ChatRepository.instance;
+      // Make sure what we are replying to is on the phone and marked read.
+      try {
+        await repo
+            .syncOnce(convId, isGroup)
+            .timeout(const Duration(seconds: 10));
+      } catch (_) {}
+
+      final sent = await repo.send(
+        convId: convId,
+        isGroup: isGroup,
+        recipients: recipients,
+        type: MessageType.text,
+        text: text,
+        waitForServer: true,
+      );
+      if (sent.status == MessageStatus.failed) throw StateError('not sent');
+      unawaited(repo.markRead(convId, isGroup));
+
+      // Android convention: keep the notification and show the reply in it,
+      // which also stops the "sending" spinner on the reply field.
+      final lines = await _lines(convId)
+        ..add({
+          's': 'You',
+          't': text,
+          'ts': DateTime.now().millisecondsSinceEpoch,
+          'me': true,
+        });
+      await _saveLines(convId, lines);
+      if (Platform.isAndroid) {
+        final meta = await _meta(convId);
+        await _postChat(
+          convId: convId,
+          isGroup: isGroup,
+          title: (meta?.title.isNotEmpty ?? false)
+              ? meta!.title
+              : (title.isEmpty ? 'Amigos' : title),
+          avatar: meta?.avatar,
+          lines: lines,
+          payload: response.payload ?? '',
+          silent: true,
+        );
+      }
+    } catch (e) {
+      debugPrint('notification reply failed: $e');
+      await _local.show(
+        id: _id('reply_failed_$convId'),
+        title: 'Reply not sent',
+        body: 'Tap to open the chat and try again.',
+        notificationDetails: const NotificationDetails(
+          android: AndroidNotificationDetails(
+            _chatChannel,
+            'Messages',
+            importance: Importance.high,
+            priority: Priority.high,
+            icon: smallIcon,
+          ),
+          iOS: DarwinNotificationDetails(),
+        ),
+        payload: response.payload,
+      );
+    }
+  }
+
+  Future<void> _markRead(NotificationResponse response) async {
+    final data = _decode(response.payload);
+    final convId = _convIdOf(data);
+    if (convId.isEmpty) return;
+    final isGroup = data['type'] == 'groupMessage';
+    try {
+      final repo = ChatRepository.instance;
+      try {
+        await repo
+            .syncOnce(convId, isGroup)
+            .timeout(const Duration(seconds: 10));
+      } catch (_) {}
+      await repo.markRead(convId, isGroup);
+    } catch (_) {}
+    await clearConversationNotifications(convId);
+  }
+
+  // ── Calls ──────────────────────────────────────────────────────────────────
+
+  Future<void> _showIncomingCall(Map<String, dynamic> data) async {
+    final callId = (data['callId'] ?? '').toString();
+    if (callId.isEmpty) return;
+    final caller = (data['callerName'] ?? 'Someone').toString();
+    final isVideo = data['callType'] == 'video';
+    final groupName = (data['groupName'] ?? '').toString();
+
+    await _local.show(
+      id: _callNotificationId(callId),
+      title: caller,
+      body: groupName.isNotEmpty
+          ? 'Incoming ${isVideo ? 'video' : 'voice'} call · $groupName'
+          : 'Incoming ${isVideo ? 'video' : 'voice'} call',
+      notificationDetails: NotificationDetails(
+        android: AndroidNotificationDetails(
+          _incomingCallChannel,
+          'Incoming calls',
+          channelDescription: 'Rings when someone calls you',
+          importance: Importance.max,
+          priority: Priority.max,
+          icon: smallIcon,
+          category: AndroidNotificationCategory.call,
+          fullScreenIntent: true,
+          ongoing: true,
+          autoCancel: false,
+          timeoutAfter: 45000,
+          visibility: NotificationVisibility.public,
+          color: const Color(0xFF22C55E),
+          colorized: true,
+          // FLAG_INSISTENT: keep ringing until answered or dismissed.
+          additionalFlags: Int32List.fromList(<int>[4]),
+          actions: const [
+            AndroidNotificationAction(
+              'decline_call',
+              'Decline',
+              titleColor: Color(0xFFEF4444),
+              showsUserInterface: false,
+              cancelNotification: true,
+            ),
+            AndroidNotificationAction(
+              'answer_call',
+              'Answer',
+              titleColor: Color(0xFF22C55E),
+              showsUserInterface: true,
+              cancelNotification: true,
+            ),
+          ],
+        ),
+        iOS: const DarwinNotificationDetails(
+          interruptionLevel: InterruptionLevel.timeSensitive,
+        ),
+      ),
+      payload: _payload(data),
+    );
+  }
+
+  Future<void> _declineCall(NotificationResponse response) async {
+    final callId = (_decode(response.payload)['callId'] ?? '').toString();
+    if (callId.isEmpty) return;
+    try {
+      await FirebaseFirestore.instance.collection('calls').doc(callId).update({
+        'status': 'declined',
+      });
+    } catch (_) {}
+    await dismissCallNotification(callId);
+  }
+
+  Future<void> dismissCallNotification(String callId) async {
+    try {
+      await _local.cancel(id: _callNotificationId(callId));
+    } catch (_) {}
+  }
+
+  /// The caller hung up (or someone else answered) before we picked up.
+  Future<void> _onCallEnded(Map<String, dynamic> data) async {
+    final callId = (data['callId'] ?? '').toString();
+    if (callId.isEmpty) return;
+    await dismissCallNotification(callId);
+    if (data['missed'] == 'true') {
+      final caller = (data['callerName'] ?? 'Someone').toString();
+      await _local.show(
+        id: _id('missed_$callId'),
+        title: 'Missed call',
+        body: '$caller tried to call you',
+        notificationDetails: const NotificationDetails(
+          android: AndroidNotificationDetails(
+            _missedCallChannel,
+            'Missed calls',
+            importance: Importance.high,
+            priority: Priority.high,
+            icon: smallIcon,
+            category: AndroidNotificationCategory.missedCall,
+            actions: [
+              AndroidNotificationAction(
+                'call_back',
+                'Call back',
+                showsUserInterface: true,
+              ),
+              AndroidNotificationAction(
+                'open_chat',
+                'Message',
+                showsUserInterface: true,
+              ),
+            ],
+          ),
+          iOS: DarwinNotificationDetails(categoryIdentifier: 'missed_call'),
+        ),
+        payload: jsonEncode({
+          'type': 'message',
+          'fromUserId': data['callerId'] ?? '',
+          'callType': data['callType'] ?? 'voice',
+        }),
+      );
+    }
+  }
+
+  // ── Everything else (likes, comments, friend requests…) ────────────────────
+
+  Future<void> _showSocial(Map<String, dynamic> data) async {
+    final title = (data['_title'] ?? '').toString();
+    final body = (data['_body'] ?? '').toString();
+    if (title.isEmpty) return;
+    final type = (data['type'] ?? '').toString();
+
+    final channel =
+        _channels[type] ?? (_socialChannel, 'Other', 'Everything else');
+    final urgent = channel.$1 == _securityChannel;
+    await _local.show(
+      id: _id('${type}_${data['fromUserId'] ?? ''}_${data['postId'] ?? ''}'),
+      title: title,
+      body: body,
+      notificationDetails: NotificationDetails(
+        android: AndroidNotificationDetails(
+          channel.$1,
+          channel.$2,
+          channelDescription: channel.$3,
+          importance: urgent ? Importance.high : Importance.defaultImportance,
+          priority: urgent ? Priority.high : Priority.defaultPriority,
+          icon: smallIcon,
+          color: const Color(0xFF6C63FF),
+          styleInformation: BigTextStyleInformation(body),
+        ),
+        iOS: const DarwinNotificationDetails(),
+      ),
+      payload: _payload(data),
+    );
+  }
+
+  // ── Navigation from a tap ──────────────────────────────────────────────────
+
+  void _navigate(Map<String, dynamic> data) {
+    final navigator = navigatorKey.currentState;
+    if (navigator == null || FirebaseAuth.instance.currentUser == null) {
+      _pendingNavigation = data;
+      return;
+    }
+
+    final type = (data['type'] ?? '').toString();
+    final fromUserId = (data['fromUserId'] ?? '').toString();
+    final groupId = (data['groupId'] ?? '').toString();
+    final postId = (data['postId'] ?? '').toString();
 
     switch (type) {
       case 'message':
         if (fromUserId.isNotEmpty) {
-          Navigator.pushNamedAndRemoveUntil(
-            context,
+          navigator.pushNamedAndRemoveUntil(
             AppRoutes.chat,
             (route) => route.isFirst,
             arguments: fromUserId,
           );
         }
-        break;
-
       case 'groupMessage':
+      case 'groupAdded':
         if (groupId.isNotEmpty) {
-          Navigator.pushNamedAndRemoveUntil(
-            context,
+          navigator.pushNamedAndRemoveUntil(
             AppRoutes.groupChat,
             (route) => route.isFirst,
             arguments: groupId,
           );
         }
-        break;
-
       case 'like':
       case 'comment':
         if (postId.isNotEmpty) {
-          Navigator.pushNamed(
-            context,
-            AppRoutes.postDetails,
-            arguments: postId,
-          );
+          navigator.pushNamed(AppRoutes.postDetails, arguments: postId);
         }
-        break;
-
-      case 'newPost':
-        if (fromUserId.isNotEmpty) {
-          Navigator.pushNamed(
-            context,
+      case 'newStory':
+        if (postId.isNotEmpty) {
+          navigator.pushNamed(AppRoutes.postDetails, arguments: postId);
+        } else if (fromUserId.isNotEmpty) {
+          navigator.pushNamed(
             AppRoutes.otherUserProfile,
             arguments: fromUserId,
           );
         }
-        break;
-
       case 'friendRequest':
-        Navigator.pushNamed(context, AppRoutes.friendRequest);
-        break;
-
+        navigator.pushNamed(AppRoutes.friendRequest);
       case 'friendRequestAccepted':
         if (fromUserId.isNotEmpty) {
-          Navigator.pushNamed(
-            context,
+          navigator.pushNamed(
             AppRoutes.otherUserProfile,
             arguments: fromUserId,
           );
         }
-        break;
-
       case 'incoming_call':
-        // Call screen handled by stream — just bring to foreground
+        // The call screen is presented by the main screen's call listener.
         break;
     }
   }
 
-  void _handleCallAction(String action) {
-    final callScreen = ActiveCallScreenState.activeInstance;
-    if (callScreen == null) return;
+  // ── Tokens ─────────────────────────────────────────────────────────────────
 
-    switch (action) {
-      case 'mute':
-        callScreen.toggleMute();
-        break;
-      case 'speaker':
-        callScreen.toggleSpeaker();
-        break;
-      case 'end':
-        callScreen.handleEnd();
-        break;
-    }
-  }
-
-  Future<void> dismissChatNotification({
-    required String fromUserId,
-    required String type,
-  }) async {
-    final notifId = '${fromUserId}_$type'.hashCode.abs() % 100000;
-    await _localNotifications.cancel(notifId);
-  }
-
-  void setAppForeground(bool inForeground) {}
-
-  /// Get and return FCM token
   Future<String?> getToken() async {
-    return await _fcm.getToken();
+    try {
+      return await _fcm.getToken();
+    } catch (_) {
+      return null;
+    }
   }
 
-  /// Listen for token refreshes and update Firestore
-  void onTokenRefresh(Function(String token) callback) {
-    _fcm.onTokenRefresh.listen(callback);
+  /// Keeps exactly one refresh listener, however often it is registered.
+  void onTokenRefresh(void Function(String token) callback) {
+    _tokenSub?.cancel();
+    _tokenSub = _fcm.onTokenRefresh.listen(callback, onError: (_) {});
+  }
+
+  Future<void> cancelAll() async {
+    try {
+      await _local.cancelAll();
+    } catch (_) {}
   }
 }

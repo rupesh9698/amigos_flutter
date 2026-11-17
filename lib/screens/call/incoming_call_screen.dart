@@ -1,12 +1,19 @@
+import 'package:amigos/l10n/l10n.dart';
+import '../../services/call_log.dart';
 import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/services.dart';
+
 import '../../config/app_colors.dart';
 import '../../models/call_model.dart';
 import '../../models/user_model.dart';
 import '../../services/call_service.dart';
-import 'active_call_screen.dart';
+import '../../services/notification_service.dart';
 import '../../services/permission_service.dart';
+import '../../widgets/call/slide_to_answer.dart';
+import '../../widgets/common/animations.dart';
+import 'active_call_screen.dart';
 
 class IncomingCallScreen extends StatefulWidget {
   final CallModel call;
@@ -27,39 +34,85 @@ class IncomingCallScreen extends StatefulWidget {
 }
 
 class _IncomingCallScreenState extends State<IncomingCallScreen> {
+  static const Duration _ringFor = Duration(seconds: 45);
+
   final CallService _callService = CallService();
   StreamSubscription? _callSubscription;
+  Timer? _ringTimer;
+  bool _busy = false;
+  bool _closed = false;
+
+  bool get _isVideo => widget.call.type == CallType.video;
 
   @override
   void initState() {
     super.initState();
-    _listenForCallEnd();
-  }
+    // The in-app screen replaces the ringing notification.
+    NotificationService.instance.dismissCallNotification(widget.call.id);
+    // Token and server connection ready before "Answer" is tapped.
+    CallPrep.warmUp(widget.call.roomName);
 
-  void _listenForCallEnd() {
     _callSubscription = _callService.streamCall(widget.call.id).listen((call) {
-      if (!mounted || call == null) return;
-      // Caller ended before we answered
-      if (call.status == CallStatus.ended || call.status == CallStatus.missed) {
-        if (mounted) Navigator.pop(context);
+      if (!mounted) return;
+      // Caller gave up, or the call document is gone.
+      if (call == null ||
+          call.status == CallStatus.ended ||
+          call.status == CallStatus.missed ||
+          call.status == CallStatus.declined) {
+        _close();
       }
     });
+
+    // Stop ringing on our side even if the caller's app died.
+    _ringTimer = Timer(_ringFor, _close);
+
+    // "Answer" tapped on the notification — before or after we appeared.
+    NotificationService.instance.answerCallRequest.addListener(
+      _onAnswerRequest,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) => _onAnswerRequest());
+  }
+
+  void _onAnswerRequest() {
+    final request = NotificationService.instance.answerCallRequest;
+    if (!mounted || request.value != widget.call.id) return;
+    request.value = null;
+    _acceptCall();
+  }
+
+  void _close() {
+    if (_closed || !mounted) return;
+    _closed = true;
+    Navigator.of(context).maybePop();
   }
 
   Future<void> _acceptCall() async {
-    // Request permissions before accepting
-    bool granted;
-    if (widget.call.type == CallType.video) {
-      granted = await PermissionService.requestCameraAndMicPermission(context);
-    } else {
-      granted = await PermissionService.requestMicrophonePermission(context);
+    if (_busy || _closed) return;
+    setState(() => _busy = true);
+
+    final granted = _isVideo
+        ? await PermissionService.requestCameraAndMicPermission(context)
+        : await PermissionService.requestMicrophonePermission(context);
+    if (!mounted) return;
+    if (!granted) {
+      setState(() => _busy = false);
+      return;
     }
 
-    if (!granted || !mounted) return;
+    try {
+      await _callService.updateCallStatus(widget.call.id, CallStatus.accepted);
+      unawaited(CallLog.answered(widget.call.id));
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      showAppSnack(context, 'The call is no longer available'.tr, error: true);
+      _close();
+      return;
+    }
+    if (!mounted || _closed) return;
 
-    await _callService.updateCallStatus(widget.call.id, CallStatus.accepted);
-    if (!mounted) return;
-
+    _closed = true;
+    _ringTimer?.cancel();
     Navigator.pushReplacement(
       context,
       MaterialPageRoute(
@@ -75,210 +128,184 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
   }
 
   Future<void> _declineCall() async {
-    await _callService.declineCall(widget.call.id);
-    if (mounted) Navigator.pop(context);
+    if (_busy || _closed) return;
+    setState(() => _busy = true);
+    unawaited(CallLog.declined(widget.call.id));
+    try {
+      // Declining a group call only dismisses it for me.
+      if (!widget.call.isGroup) {
+        await _callService.declineCall(widget.call.id);
+      }
+    } catch (_) {}
+    _close();
   }
 
   @override
   void dispose() {
+    NotificationService.instance.answerCallRequest.removeListener(
+      _onAnswerRequest,
+    );
+    _ringTimer?.cancel();
     _callSubscription?.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFF1A1A2E),
-      body: SafeArea(
-        child: SizedBox(
-          width: double.infinity,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              const SizedBox(height: 60),
+    final title = widget.caller.name.isEmpty
+        ? 'Unknown'.tr
+        : widget.caller.name;
 
-              // Call type
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
+    return PopScope(
+      // Back must not silently leave a ringing call behind.
+      canPop: _closed,
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: SystemUiOverlayStyle.light,
+        child: Scaffold(
+          body: Container(
+            width: double.infinity,
+            decoration: const BoxDecoration(gradient: AppColors.callGradient),
+            child: SafeArea(
+              child: Column(
                 children: [
-                  Icon(
-                    widget.call.type == CallType.video
-                        ? Icons.videocam
-                        : Icons.call,
-                    color: Colors.white70,
-                    size: 20,
+                  const SizedBox(height: 44),
+
+                  FadeSlideIn(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.1),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _isVideo
+                                ? Icons.videocam_rounded
+                                : Icons.call_rounded,
+                            color: Colors.white70,
+                            size: 17,
+                          ),
+                          const SizedBox(width: 7),
+                          Text(
+                            _isVideo
+                                ? 'Incoming video call'.tr
+                                : 'Incoming voice call'.tr,
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
-                  const SizedBox(width: 8),
-                  Text(
-                    widget.call.type == CallType.video
-                        ? 'Incoming Video Call'
-                        : 'Incoming Voice Call',
-                    style: const TextStyle(color: Colors.white70, fontSize: 16),
+
+                  const SizedBox(height: 36),
+
+                  FadeSlideIn(
+                    index: 1,
+                    child: PulseRings(
+                      size: 250,
+                      child: AppAvatar(
+                        imageUrl: widget.caller.profilePic,
+                        name: title,
+                        radius: 68,
+                      ),
+                    ),
                   ),
+
+                  const SizedBox(height: 22),
+
+                  FadeSlideIn(
+                    index: 2,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      child: Text(
+                        title,
+                        textAlign: TextAlign.center,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 30,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ),
+
+                  if (widget.call.isGroup)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                        widget.groupName ?? 'Group call'.tr,
+                        style: const TextStyle(
+                          color: Colors.white60,
+                          fontSize: 15,
+                        ),
+                      ),
+                    ),
+
+                  const SizedBox(height: 10),
+                  const TypingDots(color: Colors.white54, size: 5),
+
+                  const Spacer(),
+
+                  FadeSlideIn(
+                    index: 3,
+                    from: const Offset(0, 0.4),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 26),
+                      child: Column(
+                        children: [
+                          AnimatedOpacity(
+                            opacity: _busy ? 0.5 : 1,
+                            duration: const Duration(milliseconds: 200),
+                            child: SlideToAnswer(
+                              isVideo: _isVideo,
+                              enabled: !_busy,
+                              onAnswer: _acceptCall,
+                              onDecline: _declineCall,
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text(
+                                'Slide to decline'.tr,
+                                style: TextStyle(
+                                  color: Colors.white54,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              Text(
+                                'Slide to answer'.tr,
+                                style: TextStyle(
+                                  color: Colors.white54,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                  const SizedBox(height: 48),
                 ],
               ),
-
-              const SizedBox(height: 40),
-
-              // Caller avatar with pulse animation
-              _PulsingAvatar(user: widget.caller),
-
-              const SizedBox(height: 24),
-
-              // Caller name
-              Text(
-                widget.caller.name,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 28,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-
-              if (widget.call.isGroup)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Text(
-                    widget.groupName ?? 'Group Call',
-                    style: const TextStyle(color: Colors.white54, fontSize: 14),
-                  ),
-                ),
-
-              const Spacer(),
-
-              // Accept / Decline buttons
-              Padding(
-                padding: const EdgeInsets.only(bottom: 60),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: [
-                    // Decline
-                    Column(
-                      children: [
-                        GestureDetector(
-                          onTap: _declineCall,
-                          child: Container(
-                            width: 72,
-                            height: 72,
-                            decoration: const BoxDecoration(
-                              color: Colors.red,
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(
-                              Icons.call_end,
-                              color: Colors.white,
-                              size: 32,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        const Text(
-                          'Decline',
-                          style: TextStyle(color: Colors.white70),
-                        ),
-                      ],
-                    ),
-
-                    // Accept
-                    Column(
-                      children: [
-                        GestureDetector(
-                          onTap: _acceptCall,
-                          child: Container(
-                            width: 72,
-                            height: 72,
-                            decoration: const BoxDecoration(
-                              color: AppColors.online,
-                              shape: BoxShape.circle,
-                            ),
-                            child: Icon(
-                              widget.call.type == CallType.video
-                                  ? Icons.videocam
-                                  : Icons.call,
-                              color: Colors.white,
-                              size: 32,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        const Text(
-                          'Accept',
-                          style: TextStyle(color: Colors.white70),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ],
+            ),
           ),
         ),
       ),
-    );
-  }
-}
-
-// ── Pulsing Avatar ────────────────────────────────────────────────────────────
-class _PulsingAvatar extends StatefulWidget {
-  final UserModel user;
-  const _PulsingAvatar({required this.user});
-
-  @override
-  State<_PulsingAvatar> createState() => _PulsingAvatarState();
-}
-
-class _PulsingAvatarState extends State<_PulsingAvatar>
-    with SingleTickerProviderStateMixin {
-  late AnimationController _controller;
-  late Animation<double> _animation;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(
-      duration: const Duration(seconds: 1),
-      vsync: this,
-    )..repeat(reverse: true);
-    _animation = Tween<double>(
-      begin: 1.0,
-      end: 1.15,
-    ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeInOut));
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _animation,
-      builder: (context, child) {
-        return Transform.scale(
-          scale: _animation.value,
-          child: CircleAvatar(
-            radius: 64,
-            backgroundColor: AppColors.primary.withValues(alpha: 0.3),
-            backgroundImage: widget.user.profilePic.isNotEmpty
-                ? CachedNetworkImageProvider(widget.user.profilePic)
-                : null,
-            child: widget.user.profilePic.isEmpty
-                ? Text(
-                    widget.user.name.isNotEmpty
-                        ? widget.user.name[0].toUpperCase()
-                        : '?',
-                    style: const TextStyle(
-                      fontSize: 52,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.white,
-                    ),
-                  )
-                : null,
-          ),
-        );
-      },
     );
   }
 }

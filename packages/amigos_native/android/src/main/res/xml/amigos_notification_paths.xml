@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Pictures for notifications. -->
+    <cache-path name="notif" path="notif/" />
+    <!-- A copy of a document (under its real name) to open in another app. -->
+    <cache-path name="open" path="open/" />
+</paths>

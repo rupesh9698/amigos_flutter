@@ -1,0 +1,44 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isLoggedIn() {
+      return request.auth != null;
+    }
+
+    // 1:1 chat ids are "<uidA>_<uidB>"; group ids contain no underscore.
+    function canUseChatFolder(chatId) {
+      return isLoggedIn() &&
+        (!chatId.matches('.*_.*') || request.auth.uid in chatId.split('_'));
+    }
+
+    // Profile photo: anyone signed in can see it, only its owner can change it.
+    match /profile_pictures/{fileName} {
+      allow read: if isLoggedIn();
+      allow write: if isLoggedIn() &&
+        fileName == request.auth.uid + '.jpg';
+    }
+
+    match /group_pictures/{fileName} {
+      allow read, write: if isLoggedIn();
+    }
+
+    // Chat media. Files here are end-to-end encrypted before upload, so even
+    // someone who could fetch one cannot open it without the message key.
+    match /chat_images/{chatId}/{fileName} {
+      allow read, write: if canUseChatFolder(chatId);
+    }
+
+    match /chat_videos/{chatId}/{fileName} {
+      allow read, write: if canUseChatFolder(chatId);
+    }
+
+    // Stories: visible to signed-in users, written only by their owner.
+    match /story_images/{userId}/{fileName} {
+      allow read: if isLoggedIn();
+      allow write: if isLoggedIn() && request.auth.uid == userId;
+    }
+
+    // Everything else is closed (chat backups no longer use Storage at all).
+  }
+}

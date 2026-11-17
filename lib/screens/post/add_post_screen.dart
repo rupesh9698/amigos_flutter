@@ -1,16 +1,25 @@
 import 'dart:io';
-import 'package:flutter/material.dart';
-import 'package:image_picker/image_picker.dart';
+
 import 'package:image_cropper/image_cropper.dart';
-import 'package:video_player/video_player.dart';
+import 'package:amigos/l10n/l10n.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:uuid/uuid.dart';
-import '../../config/app_colors.dart';
-import '../../services/firestore_service.dart';
-import '../../services/storage_service.dart';
-import '../../widgets/common/custom_button.dart';
+import 'package:video_player/video_player.dart';
 
+import '../../config/app_colors.dart';
+import '../../models/post_model.dart';
+import '../../services/app_settings.dart';
+import '../../services/storage_service.dart';
+import '../../services/story_service.dart';
+import '../../services/telemetry.dart';
+import 'friend_picker_screen.dart';
+
+/// Creates a story: a photo, a video or text on a colour, with a caption,
+/// stickers (poll, question, location, mention), who sees it (all friends or
+/// close friends) and whether it stays on the profile after 24 hours.
 class AddPostScreen extends StatefulWidget {
   const AddPostScreen({super.key});
 
@@ -19,473 +28,699 @@ class AddPostScreen extends StatefulWidget {
 }
 
 class _AddPostScreenState extends State<AddPostScreen> {
-  final _descriptionController = TextEditingController();
-  final FirestoreService _firestoreService = FirestoreService();
-  final StorageService _storageService = StorageService();
-  final ImagePicker _picker = ImagePicker();
-  final Uuid _uuid = const Uuid();
+  final _caption = TextEditingController();
+  final _text = TextEditingController();
+  final _picker = ImagePicker();
 
-  File? _selectedFile;
+  /// Text story until a photo or video is picked.
+  File? _file;
   bool _isVideo = false;
-  VideoPlayerController? _videoController;
-  bool _isLoading = false;
-  double _uploadProgress = -1;
-  String _uploadLabel = '';
+  VideoPlayerController? _video;
+
+  int _bg = 0;
+  int _font = 0;
+  bool _keep = false;
+  bool _close = false;
+  final List<StorySticker> _stickers = [];
+
+  bool _busy = false;
+  double _progress = -1;
+
+  bool get _isText => _file == null;
 
   @override
   void dispose() {
-    _descriptionController.dispose();
-    _videoController?.dispose();
+    _caption.dispose();
+    _text.dispose();
+    _video?.dispose();
     super.dispose();
   }
 
-  // ── Pick Image ────────────────────────────────────────────────────────────
-  Future<void> _pickImage(ImageSource source) async {
-    try {
-      final XFile? picked = await _picker.pickImage(
-        source: source,
-        maxWidth: 1920,
-        maxHeight: 1920,
-        imageQuality: 90,
-      );
-      if (picked == null) return;
+  // ── Media ──────────────────────────────────────────────────────────────────
 
-      final cropped = await ImageCropper().cropImage(
-        sourcePath: picked.path,
-        aspectRatio: const CropAspectRatio(ratioX: 1, ratioY: 1),
+  Future<void> _pick({required bool video, required ImageSource source}) async {
+    try {
+      final picked = video
+          ? await _picker.pickVideo(
+              source: source,
+              maxDuration: const Duration(minutes: 1),
+            )
+          : await _picker.pickImage(
+              source: source,
+              maxWidth: 1920,
+              maxHeight: 1920,
+              imageQuality: 88,
+            );
+      if (picked == null) return;
+      final file = File(picked.path);
+      await _video?.dispose();
+      _video = null;
+      if (video) {
+        final controller = VideoPlayerController.file(file);
+        await controller.initialize();
+        await controller.setLooping(true);
+        await controller.play();
+        _video = controller;
+      }
+      setState(() {
+        _file = file;
+        _isVideo = video;
+      });
+    } catch (_) {
+      _snack('Could not open that file.'.tr);
+    }
+  }
+
+  /// Crop and rotate the story photo.
+  Future<void> _editPhoto() async {
+    final file = _file;
+    if (file == null || _isVideo) return;
+    try {
+      final edited = await ImageCropper().cropImage(
+        sourcePath: file.path,
         uiSettings: [
           AndroidUiSettings(
-            toolbarTitle: 'Crop Image',
-            toolbarColor: AppColors.primary,
+            toolbarTitle: 'Crop & rotate'.tr,
+            toolbarColor: Colors.black,
             toolbarWidgetColor: Colors.white,
-            statusBarLight: true,
+            statusBarLight: false,
+            backgroundColor: Colors.black,
             activeControlsWidgetColor: AppColors.primary,
-            cropStyle: CropStyle.rectangle,
-            lockAspectRatio: true,
-          ),
-        ],
-      );
-
-      if (cropped != null) {
-        _videoController?.dispose();
-        _videoController = null;
-        setState(() {
-          _selectedFile = File(cropped.path);
-          _isVideo = false;
-        });
-      }
-    } catch (e) {
-      _showSnack('Failed to pick image.');
-    }
-  }
-
-  // ── Pick Video ────────────────────────────────────────────────────────────
-  Future<void> _pickVideo(ImageSource source) async {
-    try {
-      final XFile? picked = await _picker.pickVideo(
-        source: source,
-        maxDuration: const Duration(minutes: 10),
-      );
-      if (picked == null) return;
-
-      final file = File(picked.path);
-      _videoController?.dispose();
-      _videoController = VideoPlayerController.file(file);
-      await _videoController!.initialize();
-      _videoController!.setLooping(true);
-      _videoController!.play();
-
-      setState(() {
-        _selectedFile = file;
-        _isVideo = true;
-      });
-    } catch (e) {
-      _showSnack('Failed to pick video.');
-    }
-  }
-
-  void _showMediaSourceSheet() {
-    showModalBottomSheet(
-      context: context,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (_) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: AppColors.divider,
-                  borderRadius: BorderRadius.circular(2),
-                ),
-              ),
-              const SizedBox(height: 16),
-              const Text(
-                'Add to Post',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(height: 8),
-              ListTile(
-                leading: const CircleAvatar(
-                  backgroundColor: AppColors.primary,
-                  child: Icon(Icons.camera_alt, color: Colors.white),
-                ),
-                title: const Text('Take a Photo'),
-                onTap: () {
-                  Navigator.pop(context);
-                  _pickImage(ImageSource.camera);
-                },
-              ),
-              ListTile(
-                leading: const CircleAvatar(
-                  backgroundColor: Colors.deepPurple,
-                  child: Icon(Icons.videocam, color: Colors.white),
-                ),
-                title: const Text('Record a Video'),
-                onTap: () {
-                  Navigator.pop(context);
-                  _pickVideo(ImageSource.camera);
-                },
-              ),
-              ListTile(
-                leading: const CircleAvatar(
-                  backgroundColor: AppColors.secondary,
-                  child: Icon(Icons.image, color: Colors.white),
-                ),
-                title: const Text('Choose Photo from Gallery'),
-                onTap: () {
-                  Navigator.pop(context);
-                  _pickImage(ImageSource.gallery);
-                },
-              ),
-              ListTile(
-                leading: const CircleAvatar(
-                  backgroundColor: Colors.deepOrange,
-                  child: Icon(Icons.video_library, color: Colors.white),
-                ),
-                title: const Text('Choose Video from Gallery'),
-                onTap: () {
-                  Navigator.pop(context);
-                  _pickVideo(ImageSource.gallery);
-                },
-              ),
+            lockAspectRatio: false,
+            aspectRatioPresets: const [
+              CropAspectRatioPreset.original,
+              CropAspectRatioPreset.ratio16x9,
+              CropAspectRatioPreset.ratio4x3,
+              CropAspectRatioPreset.square,
             ],
           ),
+          IOSUiSettings(title: 'Crop & rotate'.tr),
+        ],
+      );
+      if (edited == null || !mounted) return;
+      setState(() => _file = File(edited.path));
+    } catch (_) {
+      _snack('Could not edit the photo.'.tr);
+    }
+  }
+
+  void _backToText() async {
+    await _video?.dispose();
+    setState(() {
+      _video = null;
+      _file = null;
+      _isVideo = false;
+    });
+  }
+
+  void _mediaSheet() {
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final o in [
+              (
+                Icons.photo_camera_rounded,
+                'Take a photo'.tr,
+                false,
+                ImageSource.camera,
+              ),
+              (
+                Icons.videocam_rounded,
+                'Record a video'.tr,
+                true,
+                ImageSource.camera,
+              ),
+              (
+                Icons.photo_library_rounded,
+                'Photo from gallery'.tr,
+                false,
+                ImageSource.gallery,
+              ),
+              (
+                Icons.video_library_rounded,
+                'Video from gallery'.tr,
+                true,
+                ImageSource.gallery,
+              ),
+            ])
+              ListTile(
+                leading: CircleAvatar(
+                  backgroundColor: AppColors.primary.withValues(alpha: 0.12),
+                  child: Icon(o.$1, color: AppColors.primary),
+                ),
+                title: Text(o.$2),
+                onTap: () {
+                  Navigator.pop(sheet);
+                  _pick(video: o.$3, source: o.$4);
+                },
+              ),
+            const SizedBox(height: 8),
+          ],
         ),
       ),
     );
   }
 
-  // ── Upload & Post ─────────────────────────────────────────────────────────
-  Future<void> _handlePost() async {
-    if (_selectedFile == null) {
-      _showSnack('Please select a photo or video.');
-      return;
-    }
+  // ── Stickers ───────────────────────────────────────────────────────────────
 
-    setState(() {
-      _isLoading = true;
-      _uploadProgress = -1;
-      _uploadLabel = _isVideo ? 'Compressing video...' : 'Uploading...';
-    });
-
-    try {
-      final uid = FirebaseAuth.instance.currentUser!.uid;
-      String mediaUrl = '';
-      String? thumbnailUrl;
-
-      if (_isVideo) {
-        // Generate thumbnail
-        thumbnailUrl = await _storageService.generateVideoThumbnail(
-          videoPath: _selectedFile!.path,
-          chatId: 'posts_$uid',
-        );
-
-        setState(() {
-          _uploadProgress = 0;
-          _uploadLabel = 'Uploading video...';
-        });
-
-        // Upload video with progress
-        mediaUrl = await _storageService.uploadChatVideo(
-          videoFile: _selectedFile!,
-          chatId: 'posts_$uid',
-          onProgress: (p) {
-            if (mounted) setState(() => _uploadProgress = p);
-          },
-        );
-      } else {
-        setState(() {
-          _uploadProgress = 0;
-          _uploadLabel = 'Uploading image...';
-        });
-
-        // Upload image
-        final ref = FirebaseStorage.instance.ref().child(
-          'post_images/$uid/${_uuid.v4()}.jpg',
-        );
-        final task = ref.putFile(
-          _selectedFile!,
-          SettableMetadata(contentType: 'image/jpeg'),
-        );
-        task.snapshotEvents.listen((snap) {
-          if (snap.totalBytes > 0 && mounted) {
-            setState(
-              () => _uploadProgress = snap.bytesTransferred / snap.totalBytes,
-            );
-          }
-        });
-        await task;
-        mediaUrl = await ref.getDownloadURL();
-      }
-
-      await _firestoreService.createPost(
-        userId: uid,
-        imageUrl: mediaUrl,
-        description: _descriptionController.text,
-        isVideo: _isVideo,
-        thumbnailUrl: thumbnailUrl,
-      );
-
-      if (!mounted) return;
-      _showSnack('Post shared successfully!');
-      Navigator.pop(context);
-    } catch (e) {
-      _showSnack('Failed to share post. Please try again.');
-    } finally {
-      if (mounted) {
-        setState(() {
-          _isLoading = false;
-          _uploadProgress = -1;
-        });
-      }
-    }
-  }
-
-  void _showSnack(String msg) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(msg),
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-        margin: const EdgeInsets.all(12),
+  Future<String?> _ask(String title, String hint, {String initial = ''}) {
+    final c = TextEditingController(text: initial);
+    return showDialog<String>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: c,
+          autofocus: true,
+          maxLength: 80,
+          decoration: InputDecoration(hintText: hint),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(d),
+            child: Text('Cancel'.tr),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(d, c.text.trim()),
+            child: Text('Add'.tr),
+          ),
+        ],
       ),
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: AppColors.background,
-      appBar: AppBar(
-        title: const Text('New Post'),
+  Future<void> _addPoll() async {
+    final q = TextEditingController();
+    final a = TextEditingController(text: 'Yes'.tr);
+    final b = TextEditingController(text: 'No'.tr);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: Text('Poll'.tr),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: q,
+              autofocus: true,
+              maxLength: 80,
+              decoration: InputDecoration(hintText: 'Ask a question'.tr),
+            ),
+            TextField(
+              controller: a,
+              maxLength: 24,
+              decoration: InputDecoration(labelText: 'Option 1'.tr),
+            ),
+            TextField(
+              controller: b,
+              maxLength: 24,
+              decoration: InputDecoration(labelText: 'Option 2'.tr),
+            ),
+          ],
+        ),
         actions: [
           TextButton(
-            onPressed: _isLoading ? null : _handlePost,
-            child: _isLoading
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
-                    ),
-                  )
-                : const Text(
-                    'Share',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 16,
-                    ),
-                  ),
+            onPressed: () => Navigator.pop(d),
+            child: Text('Cancel'.tr),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(d, true),
+            child: Text('Add'.tr),
           ),
         ],
       ),
-      body: Stack(
-        children: [
-          SingleChildScrollView(
-            child: Column(
-              children: [
-                GestureDetector(
-                  onTap: _showMediaSourceSheet,
-                  child: _selectedFile == null
-                      ? Container(
-                          width: double.infinity,
-                          height: MediaQuery.of(context).size.width,
-                          color: Colors.black,
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(
-                                Icons.add_photo_alternate_outlined,
-                                size: 72,
-                                color: Colors.white.withValues(alpha: 0.6),
-                              ),
-                              const SizedBox(height: 12),
-                              Text(
-                                'Tap to add photo or video',
-                                style: TextStyle(
-                                  color: Colors.white.withValues(alpha: 0.6),
-                                  fontSize: 16,
-                                ),
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                'Required',
-                                style: TextStyle(
-                                  color: AppColors.error.withValues(alpha: 0.8),
-                                  fontSize: 13,
-                                ),
-                              ),
-                            ],
-                          ),
-                        )
-                      : _isVideo
-                      ? Container(
-                          width: double.infinity,
-                          color: Colors.black,
-                          child: _videoController?.value.isInitialized == true
-                              ? AspectRatio(
-                                  aspectRatio:
-                                      _videoController!.value.aspectRatio,
-                                  child: VideoPlayer(_videoController!),
-                                )
-                              : const SizedBox(
-                                  height: 200,
-                                  child: Center(
-                                    child: CircularProgressIndicator(
-                                      color: Colors.white,
-                                    ),
-                                  ),
-                                ),
-                        )
-                      : SizedBox(
-                          width: double.infinity,
-                          height: MediaQuery.of(context).size.width,
-                          child: Image.file(_selectedFile!, fit: BoxFit.cover),
-                        ),
-                ),
+    );
+    final question = q.text.trim();
+    final options = [a.text.trim(), b.text.trim()].where((o) => o.isNotEmpty);
+    if (ok != true || question.isEmpty || options.length < 2) return;
+    setState(() {
+      _stickers.removeWhere((s) => s['t'] == 'poll');
+      _stickers.add({'t': 'poll', 'q': question, 'o': options.toList()});
+    });
+  }
 
-                if (_selectedFile != null) ...[
-                  TextButton.icon(
-                    onPressed: _showMediaSourceSheet,
-                    icon: const Icon(Icons.edit, size: 16),
-                    label: const Text('Change'),
-                    style: TextButton.styleFrom(
-                      foregroundColor: AppColors.primary,
-                    ),
-                  ),
-                ],
+  Future<void> _addQuestion() async {
+    // "Ask me anything" is the hint, and the question if left empty.
+    final typed = await _ask('Question'.tr, 'Ask me anything'.tr);
+    if (typed == null) return;
+    final q = typed.isEmpty ? 'Ask me anything'.tr : typed;
+    setState(() {
+      _stickers.removeWhere((s) => s['t'] == 'question');
+      _stickers.add({'t': 'question', 'q': q});
+    });
+  }
 
-                // ── Caption ───────────────────────────────────────────────
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-                  child: TextField(
-                    controller: _descriptionController,
-                    maxLines: 4,
-                    maxLength: 500,
-                    decoration: InputDecoration(
-                      hintText: 'Write a caption... (optional)',
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: const BorderSide(color: AppColors.divider),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: const BorderSide(
-                          color: AppColors.primary,
-                          width: 2,
-                        ),
-                      ),
-                      filled: true,
-                      fillColor: Colors.white,
-                    ),
-                  ),
-                ),
+  Future<void> _addLocation() async {
+    final n = await _ask('Location'.tr, 'Place name'.tr);
+    if (n == null || n.isEmpty) return;
+    setState(() {
+      _stickers.removeWhere((s) => s['t'] == 'location');
+      _stickers.add({'t': 'location', 'n': n});
+    });
+  }
 
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: CustomButton(
-                    text: 'Share Post',
-                    isLoading: _isLoading,
-                    onPressed: _handlePost,
-                  ),
-                ),
-                const SizedBox(height: 32),
-              ],
-            ),
+  Future<void> _addMention() async {
+    final user = await FriendPickerScreen.pickOne(
+      context,
+      'Mention a friend'.tr,
+    );
+    if (user == null || _stickers.any((s) => s['u'] == user.uid)) return;
+    setState(
+      () => _stickers.add({
+        't': 'mention',
+        'u': user.uid,
+        'n': '@${user.username}',
+      }),
+    );
+  }
+
+  void _stickerSheet() {
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final o in [
+              (Icons.poll_rounded, 'Poll'.tr, _addPoll),
+              (Icons.help_outline_rounded, 'Question'.tr, _addQuestion),
+              (Icons.location_on_rounded, 'Location'.tr, _addLocation),
+              (Icons.alternate_email_rounded, 'Mention'.tr, _addMention),
+            ])
+              ListTile(
+                leading: Icon(o.$1, color: AppColors.primary),
+                title: Text(o.$2),
+                onTap: () {
+                  Navigator.pop(sheet);
+                  o.$3();
+                },
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _stickerLabel(StorySticker s) => switch (s['t']) {
+    'poll' => '${'Poll'.tr}: ${s['q']}',
+    'question' => '${'Question'.tr}: ${s['q']}',
+    'location' => '📍 ${s['n']}',
+    _ => '${s['n']}',
+  };
+
+  // ── Share ──────────────────────────────────────────────────────────────────
+
+  Future<void> _share() async {
+    if (_isText && _text.text.trim().isEmpty) {
+      _snack('Write something or add a photo or video.'.tr);
+      return;
+    }
+    final closeFriends = AppSettings.instance.closeFriends;
+    if (_close && closeFriends.isEmpty) {
+      _snack('Your close friends list is empty.'.tr);
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _progress = -1;
+    });
+    try {
+      final uid = FirebaseAuth.instance.currentUser!.uid;
+      var mediaUrl = '';
+      String? thumbnailUrl;
+      final file = _file;
+      if (file != null && _isVideo) {
+        thumbnailUrl = await StorageService().generateVideoThumbnail(
+          videoPath: file.path,
+          folder: 'story_images',
+          chatId: uid,
+        );
+        mediaUrl = await StorageService().uploadChatVideo(
+          videoFile: file,
+          folder: 'story_images',
+          chatId: uid,
+          onProgress: (p) {
+            if (mounted) setState(() => _progress = p);
+          },
+        );
+      } else if (file != null) {
+        final ref = FirebaseStorage.instance.ref(
+          'story_images/$uid/${const Uuid().v4()}.jpg',
+        );
+        final task = ref.putFile(
+          file,
+          SettableMetadata(contentType: 'image/jpeg'),
+        );
+        task.snapshotEvents.listen((s) {
+          if (s.totalBytes > 0 && mounted) {
+            setState(() => _progress = s.bytesTransferred / s.totalBytes);
+          }
+        }, onError: (_) {});
+        await task;
+        mediaUrl = await ref.getDownloadURL();
+      }
+
+      await StoryService.instance.create(
+        mediaUrl: mediaUrl,
+        description: _isText ? '' : _caption.text,
+        isVideo: _isVideo,
+        thumbnailUrl: thumbnailUrl,
+        keep: _keep,
+        text: _isText ? _text.text : '',
+        bg: _bg,
+        font: _font,
+        closeFriends: _close,
+        allowed: _close ? closeFriends.toList() : const [],
+        stickers: _stickers,
+      );
+      Telemetry.event('story_shared', {
+        'kind': _isText ? 'text' : (_isVideo ? 'video' : 'photo'),
+        'close_friends': _close ? 1 : 0,
+        'stickers': _stickers.length,
+      });
+      if (!mounted) return;
+      _snack('Story shared!'.tr);
+      Navigator.pop(context);
+    } catch (_) {
+      _snack('Could not share your story. Please try again.'.tr);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  static TextStyle fontStyle(int font) => switch (font) {
+    1 => const TextStyle(fontFamily: 'serif', fontWeight: FontWeight.w600),
+    2 => const TextStyle(fontFamily: 'cursive', fontWeight: FontWeight.w600),
+    3 => const TextStyle(fontFamily: 'monospace', fontWeight: FontWeight.w700),
+    _ => const TextStyle(fontWeight: FontWeight.w800),
+  };
+
+  // ── UI ─────────────────────────────────────────────────────────────────────
+
+  Widget _canvas() {
+    final file = _file;
+    if (file == null) {
+      return Container(
+        color: Color(PostModel.textBackgrounds[_bg]),
+        alignment: Alignment.center,
+        padding: const EdgeInsets.all(28),
+        child: TextField(
+          controller: _text,
+          maxLines: null,
+          maxLength: 400,
+          textAlign: TextAlign.center,
+          cursorColor: Colors.white,
+          style: fontStyle(
+            _font,
+          ).copyWith(color: Colors.white, fontSize: 30, height: 1.3),
+          decoration: InputDecoration(
+            // Plain text on the colour: none of the app's input box styling.
+            filled: false,
+            border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            contentPadding: EdgeInsets.zero,
+            counterText: '',
+            hintText: 'Type a status'.tr,
+            hintStyle: fontStyle(
+              _font,
+            ).copyWith(color: Colors.white60, fontSize: 30),
           ),
+        ),
+      );
+    }
+    final video = _video;
+    return Container(
+      color: Colors.black,
+      alignment: Alignment.center,
+      child: _isVideo
+          ? (video == null
+                ? const CircularProgressIndicator(color: Colors.white)
+                : AspectRatio(
+                    aspectRatio: video.value.aspectRatio,
+                    child: VideoPlayer(video),
+                  ))
+          : Image.file(file, fit: BoxFit.contain),
+    );
+  }
 
-          // ── Upload Progress Overlay ───────────────────────────────────
-          if (_isLoading)
-            Container(
-              color: Colors.black.withValues(alpha: 0.4),
-              child: Center(
-                child: Container(
-                  margin: const EdgeInsets.symmetric(horizontal: 48),
-                  padding: const EdgeInsets.all(24),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
+  Widget _roundButton(IconData icon, String tip, VoidCallback onTap) => Padding(
+    padding: const EdgeInsets.only(left: 6),
+    child: IconButton.filledTonal(
+      tooltip: tip,
+      style: IconButton.styleFrom(backgroundColor: Colors.black38),
+      icon: Icon(icon, color: Colors.white),
+      onPressed: _busy ? null : onTap,
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final top = MediaQuery.paddingOf(context).top;
+    return Scaffold(
+      backgroundColor: Colors.black,
+      resizeToAvoidBottomInset: true,
+      body: Column(
+        children: [
+          Expanded(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _canvas(),
+                // Top tools.
+                Positioned(
+                  top: top + 6,
+                  left: 6,
+                  right: 8,
+                  child: Row(
                     children: [
-                      Icon(
-                        _isVideo ? Icons.videocam : Icons.image,
-                        color: AppColors.primary,
-                        size: 36,
-                      ),
-                      const SizedBox(height: 12),
-                      Text(
-                        _uploadLabel,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w600,
-                          fontSize: 15,
+                      IconButton(
+                        icon: const Icon(
+                          Icons.close_rounded,
+                          color: Colors.white,
                         ),
+                        onPressed: () => Navigator.maybePop(context),
                       ),
-                      const SizedBox(height: 16),
-                      if (_uploadProgress >= 0) ...[
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(4),
-                          child: LinearProgressIndicator(
-                            value: _uploadProgress,
-                            minHeight: 6,
-                            backgroundColor: AppColors.divider.withValues(
-                              alpha: 0.5,
-                            ),
-                            valueColor: const AlwaysStoppedAnimation(
-                              AppColors.primary,
-                            ),
+                      const Spacer(),
+                      if (_isText) ...[
+                        _roundButton(
+                          Icons.palette_outlined,
+                          'Background'.tr,
+                          () => setState(
+                            () => _bg =
+                                (_bg + 1) % PostModel.textBackgrounds.length,
                           ),
                         ),
-                        const SizedBox(height: 8),
-                        Text(
-                          '${(_uploadProgress * 100).toStringAsFixed(0)}%',
-                          style: const TextStyle(
-                            fontSize: 13,
-                            color: AppColors.textSecondary,
+                        _roundButton(
+                          Icons.text_fields_rounded,
+                          'Font'.tr,
+                          () => setState(
+                            () => _font = (_font + 1) % PostModel.fontCount,
                           ),
                         ),
-                      ] else
-                        const CircularProgressIndicator(
-                          color: AppColors.primary,
+                      ] else ...[
+                        if (!_isVideo)
+                          _roundButton(
+                            Icons.crop_rotate_rounded,
+                            'Crop & rotate'.tr,
+                            _editPhoto,
+                          ),
+                        _roundButton(
+                          Icons.text_format_rounded,
+                          'Text story'.tr,
+                          _backToText,
                         ),
+                      ],
+                      _roundButton(
+                        Icons.add_reaction_outlined,
+                        'Stickers'.tr,
+                        _stickerSheet,
+                      ),
+                      _roundButton(
+                        Icons.photo_library_outlined,
+                        'Photo or video'.tr,
+                        _mediaSheet,
+                      ),
                     ],
                   ),
                 ),
-              ),
+                // Stickers added so far.
+                if (_stickers.isNotEmpty)
+                  Positioned(
+                    left: 12,
+                    right: 12,
+                    bottom: 12,
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final s in _stickers)
+                          InputChip(
+                            label: Text(
+                              _stickerLabel(s),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            onDeleted: () =>
+                                setState(() => _stickers.remove(s)),
+                          ),
+                      ],
+                    ),
+                  ),
+                if (_busy)
+                  Container(
+                    color: Colors.black54,
+                    alignment: Alignment.center,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        CircularProgressIndicator(
+                          color: Colors.white,
+                          value: _progress >= 0 ? _progress : null,
+                        ),
+                        if (_progress >= 0)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 10),
+                            child: Text(
+                              '${(_progress * 100).round()}%',
+                              style: const TextStyle(color: Colors.white),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+              ],
             ),
+          ),
+          // Bottom: caption, audience, keep, share.
+          Container(
+            color: const Color(0xFF111118),
+            padding: EdgeInsets.fromLTRB(
+              12,
+              10,
+              12,
+              MediaQuery.paddingOf(context).bottom + 10,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (!_isText)
+                  TextField(
+                    controller: _caption,
+                    maxLength: 300,
+                    style: const TextStyle(color: Colors.white),
+                    decoration: InputDecoration(
+                      hintText: 'Add a caption…'.tr,
+                      hintStyle: const TextStyle(color: Colors.white54),
+                      counterText: '',
+                      filled: true,
+                      fillColor: Colors.white12,
+                      isDense: true,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(22),
+                        borderSide: BorderSide.none,
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(22),
+                        borderSide: BorderSide.none,
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(22),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    ChoiceChip(
+                      label: Text('Friends'.tr),
+                      selected: !_close,
+                      onSelected: _busy
+                          ? null
+                          : (_) => setState(() => _close = false),
+                    ),
+                    const SizedBox(width: 6),
+                    ChoiceChip(
+                      avatar: const Icon(
+                        Icons.star_rounded,
+                        size: 18,
+                        color: Color(0xFF2ECC71),
+                      ),
+                      label: Text('Close friends'.tr),
+                      selected: _close,
+                      onSelected: _busy
+                          ? null
+                          : (_) => setState(() => _close = true),
+                    ),
+                    IconButton(
+                      tooltip: 'Edit close friends'.tr,
+                      icon: const Icon(
+                        Icons.edit_outlined,
+                        color: Colors.white70,
+                        size: 20,
+                      ),
+                      onPressed: _busy
+                          ? null
+                          : () async {
+                              await FriendPickerScreen.editCloseFriends(
+                                context,
+                              );
+                              if (mounted) setState(() {});
+                            },
+                    ),
+                  ],
+                ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: InkWell(
+                        onTap: _busy
+                            ? null
+                            : () => setState(() => _keep = !_keep),
+                        child: Row(
+                          children: [
+                            Switch(
+                              value: _keep,
+                              onChanged: _busy
+                                  ? null
+                                  : (v) => setState(() => _keep = v),
+                            ),
+                            Flexible(
+                              child: Text(
+                                'Keep on my profile after 24 hours'.tr,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    FilledButton.icon(
+                      onPressed: _busy ? null : _share,
+                      icon: const Icon(Icons.send_rounded),
+                      label: Text('Share'.tr),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );

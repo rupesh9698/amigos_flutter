@@ -1,3 +1,7 @@
+import 'package:amigos/l10n/l10n.dart';
+import '../../services/user_cache.dart';
+import '../../services/username_service.dart';
+import '../../widgets/common/username_field.dart';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -5,10 +9,8 @@ import 'package:image_picker/image_picker.dart';
 import 'package:image_cropper/image_cropper.dart';
 import '../../config/app_colors.dart';
 import '../../models/user_model.dart';
-import '../../services/firestore_service.dart';
 import '../../services/storage_service.dart';
 import '../../widgets/common/custom_button.dart';
-import '../../widgets/common/custom_text_field.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 
 class EditProfileScreen extends StatefulWidget {
@@ -23,26 +25,30 @@ class EditProfileScreen extends StatefulWidget {
 class _EditProfileScreenState extends State<EditProfileScreen> {
   final _formKey = GlobalKey<FormState>();
   late final TextEditingController _nameController;
-  late final TextEditingController _emailController;
+  late final TextEditingController _displayController;
 
-  final FirestoreService _firestoreService = FirestoreService();
   final StorageService _storageService = StorageService();
   final ImagePicker _picker = ImagePicker();
 
   File? _newImage;
   bool _isLoading = false;
+  String? _usernameError;
 
   @override
   void initState() {
     super.initState();
-    _nameController = TextEditingController(text: widget.user.name);
-    _emailController = TextEditingController(text: widget.user.email);
+    _nameController = TextEditingController(
+      text: widget.user.username.isNotEmpty
+          ? widget.user.username
+          : UsernameService.suggest(widget.user.name),
+    );
+    _displayController = TextEditingController(text: widget.user.name);
   }
 
   @override
   void dispose() {
     _nameController.dispose();
-    _emailController.dispose();
+    _displayController.dispose();
     super.dispose();
   }
 
@@ -61,7 +67,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
         aspectRatio: const CropAspectRatio(ratioX: 1, ratioY: 1),
         uiSettings: [
           AndroidUiSettings(
-            toolbarTitle: 'Crop Photo',
+            toolbarTitle: 'Crop Photo'.tr,
             toolbarColor: AppColors.primary,
             toolbarWidgetColor: Colors.white,
             activeControlsWidgetColor: AppColors.primary,
@@ -75,7 +81,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
         setState(() => _newImage = File(cropped.path));
       }
     } catch (e) {
-      _showSnack('Failed to pick image.');
+      _showSnack('Failed to pick image.'.tr);
     }
   }
 
@@ -100,8 +106,8 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                 ),
               ),
               const SizedBox(height: 16),
-              const Text(
-                'Change Photo',
+              Text(
+                'Change Photo'.tr,
                 style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
               ),
               const SizedBox(height: 8),
@@ -110,7 +116,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                   backgroundColor: AppColors.primary,
                   child: Icon(Icons.camera_alt, color: Colors.white),
                 ),
-                title: const Text('Take a Photo'),
+                title: Text('Take a Photo'.tr),
                 onTap: () {
                   Navigator.pop(context);
                   _pickImage(ImageSource.camera);
@@ -121,7 +127,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                   backgroundColor: AppColors.secondary,
                   child: Icon(Icons.photo_library, color: Colors.white),
                 ),
-                title: const Text('Choose from Gallery'),
+                title: Text('Choose from Gallery'.tr),
                 onTap: () {
                   Navigator.pop(context);
                   _pickImage(ImageSource.gallery);
@@ -137,7 +143,10 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
   Future<void> _handleSave() async {
     if (!_formKey.currentState!.validate()) return;
 
-    setState(() => _isLoading = true);
+    setState(() {
+      _isLoading = true;
+      _usernameError = null;
+    });
 
     try {
       final uid = FirebaseAuth.instance.currentUser!.uid;
@@ -155,18 +164,24 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
         );
       }
 
-      await _firestoreService.saveUserProfile(
+      await UsernameService.saveProfile(
         uid: uid,
-        name: _nameController.text,
-        email: _emailController.text,
+        username: _nameController.text,
+        displayName: _displayController.text,
         profilePic: profilePicUrl,
       );
+      UserCache.instance.clear();
 
       if (!mounted) return;
-      _showSnack('Profile updated successfully!');
+      _showSnack('Profile updated successfully!'.tr);
       Navigator.pop(context);
-    } catch (e) {
-      _showSnack('Failed to update profile. Please try again.');
+    } on UsernameTakenException {
+      if (mounted) {
+        setState(() => _usernameError = 'Already taken. Try another one'.tr);
+      }
+    } catch (e, stack) {
+      debugPrint('profile update failed: $e\n$stack');
+      _showSnack(UsernameService.describeError(e));
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -188,7 +203,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: AppColors.background,
-      appBar: AppBar(title: const Text('Edit Profile')),
+      appBar: AppBar(title: Text('Edit Profile'.tr)),
       body: SingleChildScrollView(
         padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
         child: Form(
@@ -244,113 +259,39 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
               ),
 
               const SizedBox(height: 8),
-              const Text(
-                'Tap to change photo',
+              Text(
+                'Tap to change photo'.tr,
                 style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
               ),
 
               const SizedBox(height: 32),
 
-              // ── Name ──────────────────────────────────────────────────
-              CustomTextField(
-                label: 'Display Name',
-                hint: 'Enter your name',
+              TextFormField(
+                controller: _displayController,
+                textCapitalization: TextCapitalization.words,
+                maxLength: 30,
+                validator: (v) => UsernameService.validateDisplayName(v)?.tr,
+                decoration: InputDecoration(
+                  labelText: 'Name'.tr,
+                  hintText: 'Your name'.tr,
+                  helperText:
+                      'Shown to your friends. You can change it any time.'.tr,
+                  prefixIcon: const Icon(Icons.badge_outlined),
+                  counterText: '',
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              UsernameField(
                 controller: _nameController,
-                prefixIcon: Icons.person_outline,
-                validator: (value) {
-                  if (value == null || value.trim().isEmpty) {
-                    return 'Please enter your name';
-                  }
-                  if (value.trim().length < 2) {
-                    return 'Name must be at least 2 characters';
-                  }
-                  return null;
-                },
-              ),
-
-              const SizedBox(height: 16),
-
-              // ── Email ─────────────────────────────────────────────────
-              CustomTextField(
-                label: 'Email',
-                hint: 'Enter your email address',
-                controller: _emailController,
-                prefixIcon: Icons.email_outlined,
-                keyboardType: TextInputType.emailAddress,
-                validator: (value) {
-                  if (value == null || value.trim().isEmpty) {
-                    return 'Please enter your email';
-                  }
-                  if (!RegExp(r'^[^@]+@[^@]+\.[^@]+').hasMatch(value.trim())) {
-                    return 'Please enter a valid email';
-                  }
-                  return null;
-                },
-              ),
-
-              const SizedBox(height: 16),
-
-              // Read-only phone display
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 16,
-                ),
-                decoration: BoxDecoration(
-                  color: AppColors.background,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: AppColors.divider),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(
-                      Icons.phone_outlined,
-                      color: AppColors.textSecondary,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 12),
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'Phone',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: AppColors.textSecondary,
-                          ),
-                        ),
-                        Text(
-                          FirebaseAuth.instance.currentUser?.phoneNumber ?? '',
-                          style: const TextStyle(
-                            fontSize: 15,
-                            color: AppColors.textPrimary,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const Spacer(),
-                    const Text(
-                      'Verified',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: AppColors.online,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    const Icon(
-                      Icons.verified,
-                      color: AppColors.online,
-                      size: 16,
-                    ),
-                  ],
-                ),
+                uid: widget.user.uid,
+                forcedError: _usernameError,
               ),
 
               const SizedBox(height: 32),
 
               CustomButton(
-                text: 'Save Changes',
+                text: 'Save Changes'.tr,
                 isLoading: _isLoading,
                 onPressed: _handleSave,
               ),

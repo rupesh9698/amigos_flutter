@@ -1,19 +1,15 @@
+import 'app_settings.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart';
 import '../models/friend_request_model.dart';
-import '../models/post_model.dart';
 import '../models/user_model.dart';
 import '../models/chat_model.dart';
-import '../models/message_model.dart';
 import '../models/group_model.dart';
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
-import '../models/comment_model.dart';
 import '../models/notification_model.dart';
-import '../models/starred_message_model.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import 'package:firebase_storage/firebase_storage.dart';
-import 'package:cached_network_image/cached_network_image.dart';
+import 'chat_repository.dart';
+import 'user_cache.dart';
 
 class FirestoreService {
   final FirebaseFirestore _db = FirebaseFirestore.instance;
@@ -22,41 +18,16 @@ class FirestoreService {
 
   // ─── Users ────────────────────────────────────────────────────────────────
 
-  /// Save full user profile (called from InformationScreen)
-  Future<void> saveUserProfile({
-    required String uid,
-    required String name,
-    String email = '',
-    String profilePic = '',
-    String publicKey = '',
-  }) async {
-    // Get phone from Firebase Auth (set during phone login)
-    final phone = FirebaseAuth.instance.currentUser?.phoneNumber ?? '';
-
-    await _db.collection('users').doc(uid).update({
-      'name': name.trim(),
-      'phone': phone, // from Firebase Auth
-      'email': email.trim(), // optional, entered by user
-      'profilePic': profilePic,
-      'publicKey': publicKey,
-      'profileComplete': true,
-      'online': true,
-      'lastSeen': FieldValue.serverTimestamp(),
-    });
-  }
-
-  /// Get a single user document as a UserModel
-  Future<UserModel?> getUser(String uid) async {
-    final doc = await _db.collection('users').doc(uid).get();
-    if (!doc.exists || doc.data() == null) return null;
-    return UserModel.fromMap(doc.data()!, uid);
-  }
+  /// Served from [UserCache] — one read per user instead of one per row.
+  Future<UserModel?> getUser(String uid) => UserCache.instance.get(uid);
 
   /// Stream a user document (live updates)
   Stream<UserModel?> streamUser(String uid) {
     return _db.collection('users').doc(uid).snapshots().map((snap) {
       if (!snap.exists || snap.data() == null) return null;
-      return UserModel.fromMap(snap.data()!, uid);
+      final user = UserModel.fromMap(snap.data()!, uid);
+      UserCache.instance.put(user);
+      return user;
     });
   }
 
@@ -67,15 +38,24 @@ class FirestoreService {
 
   /// Update online status
   Future<void> setOnlineStatus(String uid, bool isOnline) async {
-    await _db.collection('users').doc(uid).update({
-      'online': isOnline,
-      'lastSeen': FieldValue.serverTimestamp(),
-    });
+    // Privacy → "Last seen and online" off: publish nothing at all.
+    if (!AppSettings.instance.showLastSeen) return;
+    try {
+      await _db.collection('users').doc(uid).update({
+        'online': isOnline,
+        'lastSeen': FieldValue.serverTimestamp(),
+      });
+    } catch (_) {
+      // signed out / offline / document not created yet
+    }
   }
 
   /// Update FCM token for push notifications
   Future<void> updateFcmToken(String uid, String token) async {
-    await _db.collection('users').doc(uid).update({'fcmToken': token});
+    await _db.collection('users').doc(uid).set({
+      'fcmToken': token,
+      'platform': defaultTargetPlatform.name,
+    }, SetOptions(merge: true));
   }
 
   /// Get all users except current user (for Users fragment)
@@ -85,10 +65,11 @@ class FirestoreService {
         .where('profileComplete', isEqualTo: true)
         .snapshots()
         .map(
-          (snap) => snap.docs
-              .where((doc) => doc.id != currentUid)
-              .map((doc) => UserModel.fromMap(doc.data(), doc.id))
-              .toList(),
+          (snap) => snap.docs.where((doc) => doc.id != currentUid).map((doc) {
+            final user = UserModel.fromMap(doc.data(), doc.id);
+            UserCache.instance.put(user);
+            return user;
+          }).toList(),
         );
   }
 
@@ -289,85 +270,6 @@ class FirestoreService {
         );
   }
 
-  // ─── Posts ────────────────────────────────────────────────────────────────
-
-  /// Create a new post
-  Future<void> createPost({
-    required String userId,
-    required String imageUrl,
-    required String description,
-    bool isVideo = false,
-    String? thumbnailUrl,
-  }) async {
-    await _db.collection('posts').add({
-      'userId': userId,
-      'imageUrl': imageUrl,
-      'description': description.trim(),
-      'isVideo': isVideo,
-      'thumbnailUrl': ?thumbnailUrl,
-      'likes': [],
-      'commentCount': 0,
-      'createdAt': FieldValue.serverTimestamp(),
-    });
-  }
-
-  /// Stream posts for home feed — own posts + friends' posts.
-  /// Firestore doesn't support OR queries across different fields so we
-  /// fetch by list of UIDs (current user + friend IDs).
-  Stream<List<PostModel>> streamHomeFeedPosts({
-    required String currentUid,
-    required List<String> friendIds,
-  }) {
-    // Combine self + friends, max 10 per Firestore 'whereIn' limit
-    final uids = {currentUid, ...friendIds}.toList();
-
-    // Firestore whereIn supports max 30 items — chunk if needed
-    if (uids.isEmpty) return Stream.value([]);
-
-    return _db
-        .collection('posts')
-        .where('userId', whereIn: uids.take(30).toList())
-        .orderBy('createdAt', descending: true)
-        .snapshots()
-        .map(
-          (snap) => snap.docs
-              .map((doc) => PostModel.fromMap(doc.data(), doc.id))
-              .toList(),
-        );
-  }
-
-  /// Stream posts for a specific user's profile
-  Stream<List<PostModel>> streamUserPosts(String userId) {
-    return _db
-        .collection('posts')
-        .where('userId', isEqualTo: userId)
-        .orderBy('createdAt', descending: true)
-        .snapshots()
-        .map(
-          (snap) => snap.docs
-              .map((doc) => PostModel.fromMap(doc.data(), doc.id))
-              .toList(),
-        );
-  }
-
-  /// Toggle like on a post
-  Future<void> toggleLike({
-    required String postId,
-    required String userId,
-    required bool isLiked,
-  }) async {
-    await _db.collection('posts').doc(postId).update({
-      'likes': isLiked
-          ? FieldValue.arrayRemove([userId])
-          : FieldValue.arrayUnion([userId]),
-    });
-  }
-
-  /// Delete a post
-  Future<void> deletePost(String postId) async {
-    await _db.collection('posts').doc(postId).delete();
-  }
-
   /// Remove a friend (unfriend)
   Future<void> unfriend({required String userA, required String userB}) async {
     final batch = _db.batch();
@@ -395,6 +297,9 @@ class FirestoreService {
     // Delete messages subcollection (Firestore batch can't delete subcollections)
     // Do this after batch so unfriend itself doesn't fail if messages are missing
     await _deleteMessagesSubcollection(chatId);
+    try {
+      await ChatRepository.instance.clearConversation(chatId);
+    } catch (_) {}
   }
 
   Future<void> _deleteMessagesSubcollection(String chatId) async {
@@ -436,67 +341,6 @@ class FirestoreService {
         );
   }
 
-  /// Send a message and update the chat document atomically
-  Future<void> sendMessage({
-    required String chatId,
-    required String senderId,
-    required String receiverId,
-    required String content,
-    required MessageType type,
-    String? imageUrl,
-    String? thumbnailUrl,
-    String? replyToId,
-    String? replyToContent,
-    String? replyToSenderId,
-    MessageType? replyToType,
-  }) async {
-    final batch = _db.batch();
-    final msgRef = _db
-        .collection('messages')
-        .doc(chatId)
-        .collection('msgs')
-        .doc();
-    batch.set(msgRef, {
-      'senderId': senderId,
-      'content': content,
-      'type': type.name,
-      'imageUrl': ?imageUrl,
-      'thumbnailUrl': ?thumbnailUrl,
-      'timestamp': FieldValue.serverTimestamp(),
-      'isRead': false,
-      'replyToId': ?replyToId,
-      'replyToContent': ?replyToContent,
-      'replyToSenderId': ?replyToSenderId,
-      if (replyToType != null) 'replyToType': replyToType.name,
-    });
-    final chatRef = _db.collection('chats').doc(chatId);
-    batch.set(chatRef, {
-      'participants': [senderId, receiverId],
-      'lastMessage': content,
-      'lastMessageTime': FieldValue.serverTimestamp(),
-      'lastMessageSenderId': senderId,
-      'unreadCount': {receiverId: FieldValue.increment(1)},
-      'hiddenFor': FieldValue.arrayRemove([senderId]),
-    }, SetOptions(merge: true));
-    await batch.commit();
-  }
-
-  /// Stream messages for a chat — newest first (list is reversed in UI)
-  Stream<List<MessageModel>> streamMessages(String chatId) {
-    return _db
-        .collection('messages')
-        .doc(chatId)
-        .collection('msgs')
-        .orderBy('timestamp', descending: true)
-        .limit(100)
-        .snapshots()
-        .map(
-          (snap) => snap.docs
-              .map((doc) => MessageModel.fromMap(doc.data(), doc.id))
-              .toList(),
-        );
-  }
-
   /// Reset unread count when user opens a chat
   Future<void> markChatAsRead({
     required String chatId,
@@ -518,7 +362,10 @@ class FirestoreService {
   }) async {
     await _db.collection('chats').doc(chatId).update({
       'hiddenFor': FieldValue.arrayUnion([userId]),
+      'unreadCount.$userId': 0,
     });
+    // The history lives on this phone — removing the chat clears it here.
+    await ChatRepository.instance.clearConversation(chatId);
   }
 
   // ─── Groups ───────────────────────────────────────────────────────────────
@@ -582,70 +429,6 @@ class FirestoreService {
       if (!snap.exists || snap.data() == null) return null;
       return GroupModel.fromMap(snap.data()!, snap.id);
     });
-  }
-
-  /// Stream group messages
-  Stream<List<MessageModel>> streamGroupMessages(String groupId) {
-    return _db
-        .collection('groupMessages')
-        .doc(groupId)
-        .collection('msgs')
-        .orderBy('timestamp', descending: true)
-        .limit(100)
-        .snapshots()
-        .map(
-          (snap) => snap.docs
-              .map((doc) => MessageModel.fromMap(doc.data(), doc.id))
-              .toList(),
-        );
-  }
-
-  /// Send a group message
-  Future<void> sendGroupMessage({
-    required String groupId,
-    required String senderId,
-    required List<String> memberIds,
-    required String content,
-    required MessageType type,
-    String? imageUrl,
-    String? thumbnailUrl,
-    String? replyToId,
-    String? replyToContent,
-    String? replyToSenderId,
-    MessageType? replyToType,
-  }) async {
-    final batch = _db.batch();
-    final msgRef = _db
-        .collection('groupMessages')
-        .doc(groupId)
-        .collection('msgs')
-        .doc();
-    batch.set(msgRef, {
-      'senderId': senderId,
-      'content': content,
-      'type': type.name,
-      'imageUrl': ?imageUrl,
-      'thumbnailUrl': ?thumbnailUrl,
-      'timestamp': FieldValue.serverTimestamp(),
-      'isRead': false,
-      'replyToId': ?replyToId,
-      'replyToContent': ?replyToContent,
-      'replyToSenderId': ?replyToSenderId,
-      if (replyToType != null) 'replyToType': replyToType.name,
-    });
-    final unreadUpdate = <String, dynamic>{};
-    for (final uid in memberIds) {
-      if (uid != senderId) {
-        unreadUpdate['unreadCount.$uid'] = FieldValue.increment(1);
-      }
-    }
-    batch.update(_db.collection('groups').doc(groupId), {
-      'lastMessage': content,
-      'lastMessageTime': FieldValue.serverTimestamp(),
-      'lastMessageSenderId': senderId,
-      ...unreadUpdate,
-    });
-    await batch.commit();
   }
 
   /// Mark group chat as read
@@ -729,10 +512,17 @@ class FirestoreService {
 
   /// Delete entire group
   Future<void> deleteGroup(String groupId) async {
-    // Delete group document
+    // Messages first: they can only be read (to find them) while the group
+    // still exists. Not fatal: the group goes either way.
+    try {
+      await _deleteGroupMessages(groupId).timeout(const Duration(seconds: 20));
+    } catch (e) {
+      debugPrint('group messages not cleared: $e');
+    }
     await _db.collection('groups').doc(groupId).delete();
-    // Delete all group messages
-    await _deleteGroupMessages(groupId);
+    try {
+      await ChatRepository.instance.clearConversation(groupId);
+    } catch (_) {}
   }
 
   Future<void> _deleteGroupMessages(String groupId) async {
@@ -756,122 +546,6 @@ class FirestoreService {
     required String userId,
   }) async {
     await removeGroupMember(groupId: groupId, memberUid: userId);
-  }
-
-  // ─── Comments ─────────────────────────────────────────────────────────────
-
-  /// Stream comments for a post
-  Stream<List<CommentModel>> streamComments(String postId) {
-    return _db
-        .collection('comments')
-        .doc(postId)
-        .collection('list')
-        .orderBy('createdAt', descending: false)
-        .snapshots()
-        .map(
-          (snap) => snap.docs
-              .map((doc) => CommentModel.fromMap(doc.data(), doc.id))
-              .toList(),
-        );
-  }
-
-  /// Add a comment
-  Future<void> addComment({
-    required String postId,
-    required String userId,
-    required String text,
-  }) async {
-    final batch = _db.batch();
-
-    final commentRef = _db
-        .collection('comments')
-        .doc(postId)
-        .collection('list')
-        .doc();
-
-    batch.set(commentRef, {
-      'userId': userId,
-      'text': text.trim(),
-      'createdAt': FieldValue.serverTimestamp(),
-      'replyCount': 0,
-    });
-
-    // Increment post comment count
-    batch.update(_db.collection('posts').doc(postId), {
-      'commentCount': FieldValue.increment(1),
-    });
-
-    await batch.commit();
-  }
-
-  /// Delete a comment
-  Future<void> deleteComment({
-    required String postId,
-    required String commentId,
-  }) async {
-    final batch = _db.batch();
-
-    batch.delete(
-      _db.collection('comments').doc(postId).collection('list').doc(commentId),
-    );
-
-    batch.update(_db.collection('posts').doc(postId), {
-      'commentCount': FieldValue.increment(-1),
-    });
-
-    await batch.commit();
-  }
-
-  /// Stream replies for a comment
-  Stream<List<CommentModel>> streamReplies({
-    required String postId,
-    required String commentId,
-  }) {
-    return _db
-        .collection('comments')
-        .doc(postId)
-        .collection('list')
-        .doc(commentId)
-        .collection('replies')
-        .orderBy('createdAt', descending: false)
-        .snapshots()
-        .map(
-          (snap) => snap.docs
-              .map((doc) => CommentModel.fromMap(doc.data(), doc.id))
-              .toList(),
-        );
-  }
-
-  /// Add a reply to a comment
-  Future<void> addReply({
-    required String postId,
-    required String commentId,
-    required String userId,
-    required String text,
-  }) async {
-    final batch = _db.batch();
-
-    final replyRef = _db
-        .collection('comments')
-        .doc(postId)
-        .collection('list')
-        .doc(commentId)
-        .collection('replies')
-        .doc();
-
-    batch.set(replyRef, {
-      'userId': userId,
-      'text': text.trim(),
-      'createdAt': FieldValue.serverTimestamp(),
-    });
-
-    // Increment reply count on comment
-    batch.update(
-      _db.collection('comments').doc(postId).collection('list').doc(commentId),
-      {'replyCount': FieldValue.increment(1)},
-    );
-
-    await batch.commit();
   }
 
   // ─── Notifications ────────────────────────────────────────────────────────
@@ -919,208 +593,6 @@ class FirestoreService {
         .map((snap) => snap.docs.length);
   }
 
-  Future<PostModel?> getPostById(String postId) async {
-    final doc = await _db.collection('posts').doc(postId).get();
-    if (!doc.exists || doc.data() == null) return null;
-    return PostModel.fromMap(doc.data()!, doc.id);
-  }
-
-  /// Stream a single post document (for real-time updates)
-  Stream<PostModel?> streamPost(String postId) {
-    return _db.collection('posts').doc(postId).snapshots().map((snap) {
-      if (!snap.exists || snap.data() == null) return null;
-      return PostModel.fromMap(snap.data()!, snap.id);
-    });
-  }
-
-  // ─── Starred Messages ─────────────────────────────────────────────────────
-  Future<void> starMessage({
-    required String userId,
-    required MessageModel message,
-    required String chatId,
-    required bool isGroup,
-    required String chatName,
-  }) async {
-    // Ensure parent document exists for collectionGroup queries
-    await _db.collection('starredMessages').doc(userId).set({
-      'updatedAt': FieldValue.serverTimestamp(),
-    }, SetOptions(merge: true));
-
-    final contentToStore = message.type == MessageType.video
-        ? (message.thumbnailUrl ?? message.content)
-        : message.content;
-
-    await _db
-        .collection('starredMessages')
-        .doc(userId)
-        .collection('list')
-        .doc(message.id)
-        .set({
-      'chatId': chatId,
-      'messageId': message.id,
-      'content': contentToStore,
-      'type': message.type.name,
-      if (message.imageUrl != null) 'imageUrl': message.imageUrl,
-      'senderId': message.senderId,
-      'isGroup': isGroup,
-      'chatName': chatName,
-      'originalTimestamp': Timestamp.fromDate(message.timestamp),
-      'starredAt': FieldValue.serverTimestamp(),
-    });
-  }
-
-  Future<void> unstarMessage({
-    required String userId,
-    required String messageId,
-  }) async {
-    await _db
-        .collection('starredMessages')
-        .doc(userId)
-        .collection('list')
-        .doc(messageId)
-        .delete();
-  }
-
-  Future<bool> isMessageStarred({
-    required String userId,
-    required String messageId,
-  }) async {
-    final doc = await _db
-        .collection('starredMessages')
-        .doc(userId)
-        .collection('list')
-        .doc(messageId)
-        .get();
-    return doc.exists;
-  }
-
-  Stream<List<StarredMessageModel>> streamStarredMessages(String userId) {
-    return _db
-        .collection('starredMessages')
-        .doc(userId)
-        .collection('list')
-        .orderBy('starredAt', descending: true)
-        .snapshots()
-        .map(
-          (snap) => snap.docs
-              .map((doc) => StarredMessageModel.fromMap(doc.data(), doc.id))
-              .toList(),
-        );
-  }
-
-  // ─── Forward Message ──────────────────────────────────────────────────────
-
-  /// Forward a message to a 1-to-1 chat
-  Future<void> forwardMessageToChat({
-    required String chatId,
-    required String senderId,
-    required String receiverId,
-    required String content, // re-encrypted by caller
-    required MessageType type,
-    String? imageUrl,
-  }) async {
-    await sendMessage(
-      chatId: chatId,
-      senderId: senderId,
-      receiverId: receiverId,
-      content: content,
-      type: type,
-      imageUrl: imageUrl,
-    );
-  }
-
-  /// Forward a message to a group
-  Future<void> forwardMessageToGroup({
-    required String groupId,
-    required String senderId,
-    required List<String> memberIds,
-    required String content,
-    required MessageType type,
-    String? imageUrl,
-  }) async {
-    await sendGroupMessage(
-      groupId: groupId,
-      senderId: senderId,
-      memberIds: memberIds,
-      content: content,
-      type: type,
-      imageUrl: imageUrl,
-    );
-  }
-
-  /// Delete a single message from Firestore and all users' starred messages
-  Future<void> deleteMessage({
-    required String chatId,
-    required String messageId,
-    required bool isGroup,
-  }) async {
-    DocumentSnapshot msgDoc;
-    if (isGroup) {
-      msgDoc = await _db
-          .collection('groupMessages')
-          .doc(chatId)
-          .collection('msgs')
-          .doc(messageId)
-          .get();
-    } else {
-      msgDoc = await _db
-          .collection('messages')
-          .doc(chatId)
-          .collection('msgs')
-          .doc(messageId)
-          .get();
-    }
-
-    final msgData = msgDoc.data() as Map<String, dynamic>?;
-    final imageUrl = msgData?['imageUrl'] as String?;
-    final thumbnailUrl = msgData?['thumbnailUrl'] as String?;
-
-    await msgDoc.reference.delete();
-
-    // Delete from Firebase Storage
-    if (imageUrl != null && imageUrl.isNotEmpty) {
-      try {
-        await FirebaseStorage.instance.refFromURL(imageUrl).delete();
-      } catch (_) {}
-      // Evict from image cache so UI updates immediately
-      await CachedNetworkImage.evictFromCache(imageUrl);
-    }
-    if (thumbnailUrl != null && thumbnailUrl.isNotEmpty) {
-      try {
-        await FirebaseStorage.instance.refFromURL(thumbnailUrl).delete();
-      } catch (_) {}
-      await CachedNetworkImage.evictFromCache(thumbnailUrl);
-    }
-
-    // Delete from all users' starred messages
-    _deleteFromAllStarred(messageId);
-  }
-
-  /// Delete from ALL users' starred messages using collectionGroup
-  Future<void> _deleteFromAllStarred(String messageId) async {
-    try {
-      // Use collectionGroup to find exactly this messageId across all users
-      final snap = await _db
-          .collectionGroup('list')
-          .where(FieldPath.documentId, isEqualTo: messageId)
-          .get();
-
-      if (snap.docs.isEmpty) {
-        debugPrint('_deleteFromAllStarred: no starred entries for $messageId');
-        return;
-      }
-
-      final batch = _db.batch();
-      for (final doc in snap.docs) {
-        batch.delete(doc.reference);
-      }
-      await batch.commit();
-      debugPrint('_deleteFromAllStarred: deleted ${snap.docs.length} entries');
-    } catch (e) {
-      debugPrint('_deleteFromAllStarred error: $e');
-    }
-  }
-
   Stream<int> streamFriendsCount(String userId) {
     return _db
         .collection('friends')
@@ -1128,5 +600,21 @@ class FirestoreService {
         .collection('list')
         .snapshots()
         .map((snap) => snap.docs.length);
+  }
+}
+
+/// Reports about users (reviewed from the Firebase console).
+extension ReportsApi on FirestoreService {
+  Future<void> reportUser({
+    required String reporterId,
+    required String reportedId,
+    required String reason,
+  }) async {
+    await db.collection('reports').add({
+      'reporterId': reporterId,
+      'reportedId': reportedId,
+      'reason': reason,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
   }
 }

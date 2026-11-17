@@ -15,7 +15,23 @@
       },
       "oauth_client": [
         {
-          "client_id": "370354212447-95fd5e4j76nmu760t3ftvcghm251iiss.apps.googleusercontent.com",
+          "client_id": "370354212447-aern02dnrose3o7tlddmtd15nq6q4v8b.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.chat.amigos",
+            "certificate_hash": "9c4bcabcd5bfc2ca95c28421f4fb26c7a910304e"
+          }
+        },
+        {
+          "client_id": "370354212447-d3lag1bkegck66k7146befnhsc3nsgll.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.chat.amigos",
+            "certificate_hash": "56b0bcfbaaba657cda889bd3068338f7def46adb"
+          }
+        },
+        {
+          "client_id": "370354212447-rvqt979kcon85v3dgo3taquggq2h3ft9.apps.googleusercontent.com",
           "client_type": 3
         }
       ],
@@ -28,8 +44,15 @@
         "appinvite_service": {
           "other_platform_oauth_client": [
             {
-              "client_id": "370354212447-95fd5e4j76nmu760t3ftvcghm251iiss.apps.googleusercontent.com",
+              "client_id": "370354212447-rvqt979kcon85v3dgo3taquggq2h3ft9.apps.googleusercontent.com",
               "client_type": 3
+            },
+            {
+              "client_id": "370354212447-ef0ln5d6gekjdksbe9q6k6gdndh5qakf.apps.googleusercontent.com",
+              "client_type": 2,
+              "ios_info": {
+                "bundle_id": "com.chat.amigos"
+              }
             }
           ]
         }

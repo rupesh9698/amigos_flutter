@@ -1,3 +1,7 @@
+import '../../widgets/common/list_card.dart';
+import '../../widgets/common/blocking_loader.dart';
+import 'group_admin_section.dart';
+import 'package:amigos/l10n/l10n.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -37,52 +41,84 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Delete Group'),
-        content: const Text(
-          'This will permanently delete the group and all its messages for everyone. This cannot be undone.',
+        title: Text('Delete Group'.tr),
+        content: Text(
+          'This will permanently delete the group and all its messages for everyone. This cannot be undone.'
+              .tr,
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
+            child: Text('Cancel'.tr),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
-              'Delete',
-              style: TextStyle(color: AppColors.error),
-            ),
+            child: Text('Delete'.tr, style: TextStyle(color: AppColors.error)),
           ),
         ],
       ),
     );
 
-    if (confirm != true) return;
+    if (confirm != true || !mounted) return;
 
-    await _firestoreService.deleteGroup(groupId);
-    if (!mounted) return;
-    // Pop back to Groups fragment
-    Navigator.popUntil(context, (route) => route.isFirst);
+    _leaving = true;
+    // A small "Deleting…" dialog while it runs, then back to the chats.
+    final navigator = Navigator.of(context);
+    final closeLoader = showBlockingLoader(
+      context,
+      icon: Icons.delete_outline_rounded,
+      title: 'Deleting group…'.tr,
+    );
+    Object? error;
+    try {
+      await _firestoreService
+          .deleteGroup(groupId)
+          .timeout(const Duration(seconds: 30));
+    } catch (e) {
+      error = e;
+    }
+    if (error != null) {
+      _leaving = false;
+      closeLoader();
+      if (mounted) {
+        _showSnack('Could not delete the group. Try again.'.tr);
+      }
+      return;
+    }
+    navigator.popUntil((route) => route.isFirst);
   }
+
+  /// Set while this screen is leaving because the group is gone (deleted
+  /// here or by another admin), so it is left only once.
+  bool _leaving = false;
+
+  void _groupGone() {
+    if (_leaving) return;
+    _leaving = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      Navigator.of(context).popUntil((route) => route.isFirst);
+    });
+  }
+
+  /// The group was loaded once (null afterwards means it was deleted).
+  bool _hadGroup = false;
 
   // ── Leave group (non-admin) ───────────────────────────────────────────────
   Future<void> _handleLeaveGroup(String groupId) async {
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Leave Group'),
-        content: const Text('Are you sure you want to leave this group?'),
+        title: Text('Leave Group'.tr),
+        content: Text('Are you sure you want to leave this group?'.tr),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
+            child: Text('Cancel'.tr),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
-              'Leave',
-              style: TextStyle(color: AppColors.error),
-            ),
+            child: Text('Leave'.tr, style: TextStyle(color: AppColors.error)),
           ),
         ],
       ),
@@ -181,7 +217,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                       : AppColors.primary,
                 ),
                 title: Text(
-                  isAlreadyAdmin ? 'Remove Admin' : 'Make Admin',
+                  isAlreadyAdmin ? 'Remove Admin'.tr : 'Make Admin'.tr,
                   style: TextStyle(
                     color: isAlreadyAdmin
                         ? AppColors.textSecondary
@@ -212,8 +248,8 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                   Icons.remove_circle_outline,
                   color: AppColors.error,
                 ),
-                title: const Text(
-                  'Remove from Group',
+                title: Text(
+                  'Remove from Group'.tr,
                   style: TextStyle(color: AppColors.error),
                 ),
                 onTap: () async {
@@ -221,17 +257,17 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                   final confirm = await showDialog<bool>(
                     context: context,
                     builder: (c) => AlertDialog(
-                      title: const Text('Remove Member'),
+                      title: Text('Remove Member'.tr),
                       content: Text('Remove ${member.name} from the group?'),
                       actions: [
                         TextButton(
                           onPressed: () => Navigator.pop(c, false),
-                          child: const Text('Cancel'),
+                          child: Text('Cancel'.tr),
                         ),
                         TextButton(
                           onPressed: () => Navigator.pop(c, true),
-                          child: const Text(
-                            'Remove',
+                          child: Text(
+                            'Remove'.tr,
                             style: TextStyle(color: AppColors.error),
                           ),
                         ),
@@ -260,8 +296,8 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
 
     if (groupId == null) {
       return Scaffold(
-        appBar: AppBar(title: const Text('Group Info')),
-        body: const Center(child: Text('Group not found.')),
+        appBar: AppBar(title: Text('Group Info'.tr)),
+        body: Center(child: Text('Group not found.'.tr)),
       );
     }
 
@@ -270,9 +306,18 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
       builder: (context, groupSnap) {
         final group = groupSnap.data;
 
+        // Deleted (here or elsewhere): back to the chats, not a spinner.
+        if (group == null &&
+            _hadGroup &&
+            groupSnap.hasData == false &&
+            groupSnap.connectionState == ConnectionState.active) {
+          _groupGone();
+        }
+        if (group != null) _hadGroup = true;
+
         if (group == null) {
           return Scaffold(
-            appBar: AppBar(title: const Text('Group Info')),
+            appBar: AppBar(title: Text('Group Info'.tr)),
             body: const Center(child: CircularProgressIndicator()),
           );
         }
@@ -284,12 +329,13 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
         return Scaffold(
           backgroundColor: AppColors.background,
           appBar: AppBar(
-            title: const Text('Group Info'),
+            title: Text('Group Info'.tr),
             actions: [
-              if (isAdmin)
+              // Everyone may edit, unless admins turned that off.
+              if (group.canEditInfo(_currentUid))
                 IconButton(
                   icon: const Icon(Icons.edit_outlined),
-                  tooltip: 'Edit Group',
+                  tooltip: 'Edit Group'.tr,
                   onPressed: () => Navigator.pushNamed(
                     context,
                     AppRoutes.groupEdit,
@@ -303,7 +349,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
               // ── Group Header ─────────────────────────────────────────────
               SliverToBoxAdapter(
                 child: Container(
-                  color: Colors.white,
+                  color: AppColors.surface,
                   padding: const EdgeInsets.all(24),
                   child: Column(
                     children: [
@@ -335,7 +381,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                       // Group name
                       Text(
                         group.name,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 22,
                           fontWeight: FontWeight.bold,
                           color: AppColors.textPrimary,
@@ -347,7 +393,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                         const SizedBox(height: 8),
                         Text(
                           group.description,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 14,
                             color: AppColors.textSecondary,
                           ),
@@ -360,7 +406,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                       // Created date
                       Text(
                         'Created ${DateFormat('MMM d, yyyy').format(group.createdAt)}',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 13,
                           color: AppColors.textSecondary,
                         ),
@@ -383,7 +429,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                                   Icons.person_add_outlined,
                                   size: 18,
                                 ),
-                                label: const Text('Add Members'),
+                                label: Text('Add Members'.tr),
                                 style: OutlinedButton.styleFrom(
                                   foregroundColor: AppColors.primary,
                                   side: const BorderSide(
@@ -404,7 +450,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                                   Icons.delete_outline,
                                   size: 18,
                                 ),
-                                label: const Text('Delete Group'),
+                                label: Text('Delete Group'.tr),
                                 style: OutlinedButton.styleFrom(
                                   foregroundColor: AppColors.error,
                                   side: const BorderSide(
@@ -426,7 +472,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                           child: OutlinedButton.icon(
                             onPressed: () => _handleLeaveGroup(group.id),
                             icon: const Icon(Icons.exit_to_app, size: 18),
-                            label: const Text('Leave Group'),
+                            label: Text('Leave Group'.tr),
                             style: OutlinedButton.styleFrom(
                               foregroundColor: AppColors.error,
                               side: const BorderSide(color: AppColors.error),
@@ -443,6 +489,10 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                 ),
               ),
 
+              // ── Admin settings, invite link, join requests ───────────────
+              if (isAdmin)
+                SliverToBoxAdapter(child: GroupAdminSection(group: group)),
+
               // ── Members Header ───────────────────────────────────────────
               SliverToBoxAdapter(
                 child: Padding(
@@ -451,7 +501,7 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                     children: [
                       Text(
                         '${group.members.length} Members',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 15,
                           fontWeight: FontWeight.w700,
                           color: AppColors.textPrimary,
@@ -481,94 +531,95 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                       final user = userSnap.data;
                       final memberIsAdmin = group.isAdmin(uid);
 
-                      return ListTile(
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 4,
-                        ),
-                        onTap: isAdmin && uid != _currentUid
-                            ? () => _showMemberPopup(
-                                group: group,
-                                member:
-                                    user ??
-                                    UserModel(
-                                      uid: uid,
-                                      name: uid,
-                                      email: '',
-                                      createdAt: DateTime.now(),
-                                    ),
-                              )
-                            : null,
-                        leading: CircleAvatar(
-                          radius: 24,
-                          backgroundColor: AppColors.primary.withValues(
-                            alpha: 0.15,
+                      return ListCard(
+                        child: ListTile(
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 4,
                           ),
-                          backgroundImage:
-                              (user?.profilePic.isNotEmpty ?? false)
-                              ? CachedNetworkImageProvider(user!.profilePic)
+                          onTap: isAdmin && uid != _currentUid
+                              ? () => _showMemberPopup(
+                                  group: group,
+                                  member:
+                                      user ??
+                                      UserModel(
+                                        uid: uid,
+                                        name: uid,
+                                        createdAt: DateTime.now(),
+                                      ),
+                                )
                               : null,
-                          child: (user?.profilePic.isEmpty ?? true)
-                              ? Text(
-                                  user?.name.isNotEmpty == true
-                                      ? user!.name[0].toUpperCase()
-                                      : '?',
+                          leading: CircleAvatar(
+                            radius: 24,
+                            backgroundColor: AppColors.primary.withValues(
+                              alpha: 0.15,
+                            ),
+                            backgroundImage:
+                                (user?.profilePic.isNotEmpty ?? false)
+                                ? CachedNetworkImageProvider(user!.profilePic)
+                                : null,
+                            child: (user?.profilePic.isEmpty ?? true)
+                                ? Text(
+                                    user?.name.isNotEmpty == true
+                                        ? user!.name[0].toUpperCase()
+                                        : '?',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      color: AppColors.primary,
+                                    ),
+                                  )
+                                : null,
+                          ),
+                          title: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  uid == _currentUid
+                                      ? '${user?.name ?? 'You'} (You)'
+                                      : user?.name ?? 'Loading...'.tr,
                                   style: const TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    color: AppColors.primary,
+                                    fontWeight: FontWeight.w500,
+                                    fontSize: 15,
                                   ),
+                                ),
+                              ),
+                              if (memberIsAdmin)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: AppColors.primary.withValues(
+                                      alpha: 0.1,
+                                    ),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    'Admin'.tr,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: AppColors.primary,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          subtitle: Text(
+                            user?.handle ?? '',
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                          trailing: isAdmin && uid != _currentUid
+                              ? Icon(
+                                  Icons.more_vert,
+                                  color: AppColors.textSecondary,
                                 )
                               : null,
                         ),
-                        title: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                uid == _currentUid
-                                    ? '${user?.name ?? 'You'} (You)'
-                                    : user?.name ?? 'Loading...',
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w500,
-                                  fontSize: 15,
-                                ),
-                              ),
-                            ),
-                            if (memberIsAdmin)
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 2,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: AppColors.primary.withValues(
-                                    alpha: 0.1,
-                                  ),
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                child: const Text(
-                                  'Admin',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: AppColors.primary,
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                        subtitle: Text(
-                          user?.email ?? '',
-                          style: const TextStyle(
-                            fontSize: 13,
-                            color: AppColors.textSecondary,
-                          ),
-                        ),
-                        trailing: isAdmin && uid != _currentUid
-                            ? const Icon(
-                                Icons.more_vert,
-                                color: AppColors.textSecondary,
-                              )
-                            : null,
                       );
                     },
                   );

@@ -24,10 +24,10 @@ class PipService {
     bool isSpeakerOn = false,
   }) async {
     await _notifications.show(
-      99999,
-      '📞 Voice Call',
-      callerName,
-      NotificationDetails(
+      id: 99999,
+      title: '📞 Voice Call',
+      body: callerName,
+      notificationDetails: NotificationDetails(
         android: AndroidNotificationDetails(
           'call_channel',
           'Call Controls',
@@ -35,7 +35,7 @@ class PipService {
           priority: Priority.high,
           ongoing: true,
           autoCancel: false,
-          icon: '@mipmap/ic_launcher',
+          icon: 'ic_notification',
           actions: [
             AndroidNotificationAction(
               'mute_call',
@@ -81,13 +81,24 @@ class PipService {
   }
 
   static Future<void> dismissVoiceCallNotification() async {
-    await _notifications.cancel(99999);
+    await _notifications.cancel(id: 99999);
   }
 
   static Future<void> startCallForegroundService() async {
     try {
       await _channel.invokeMethod('startCallService');
     } catch (_) {}
+  }
+
+  /// Tells the call's foreground service that screen capture is starting or
+  /// has ended (Android only allows capture while such a service runs).
+  static Future<bool> setScreenShare(bool on) async {
+    try {
+      await _channel.invokeMethod('setScreenShare', on);
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   static Future<void> stopCallForegroundService() async {

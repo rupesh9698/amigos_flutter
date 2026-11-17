@@ -1,35 +1,18 @@
 # dart run flutter_launcher_icons
 flutter_launcher_icons:
-  # Android Configuration
+  # Android
   android: true
-  image_path: "assets/icon/logo.png"
-  adaptive_icon_background: "#FFFFFF"
+  # Full icon (logo on its dark-blue background) for older launchers.
+  image_path: "assets/icon/app_logo.png"
+  # Adaptive icon (Android 8+): the transparent mark on a matching dark
+  # background. It was white before, which made the logo's white ring vanish.
+  adaptive_icon_background: "#1B1A5C"
   adaptive_icon_foreground: "assets/icon/logo.png"
+  # Keeps the mark inside the safe zone so round / squircle masks don't crop it.
+  adaptive_icon_foreground_inset: 18
+  min_sdk_android: 21
 
-  # iOS Configuration
+  # iOS (must not have transparency)
   ios: true
-  image_path_ios: "assets/icon/logo.png"
-  background_color_ios: "#FFFFFF"
-
-  # Web Configuration
-  web:
-    generate: true
-    image_path: "assets/icon/logo.png"
-    background_color: "#FFFFFF"
-    theme_color: "#000000"
-
-  # Windows Configuration
-  windows:
-    generate: true
-    image_path: "assets/icon/logo.png"
-    icon_size: 48 # Default sizes are generated automatically
-
-  # macOS Configuration
-  macos:
-    generate: true
-    image_path: "assets/icon/logo.png"
-
-  # Linux Configuration
-  linux:
-    generate: true
-    image_path: "assets/icon/logo.png"
+  image_path_ios: "assets/icon/app_logo.png"
+  remove_alpha_ios: true

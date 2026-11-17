@@ -1,3 +1,4 @@
+import 'package:amigos/l10n/l10n.dart';
 import 'package:flutter/material.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:video_player/video_player.dart';
@@ -173,12 +174,12 @@ class _PostVideoPlayerState extends State<PostVideoPlayer> {
                       color: Colors.black54,
                       borderRadius: BorderRadius.circular(8),
                     ),
-                    child: const Row(
+                    child: Row(
                       children: [
                         Icon(Icons.videocam, color: Colors.white, size: 13),
                         SizedBox(width: 3),
                         Text(
-                          'Video',
+                          'Video'.tr,
                           style: TextStyle(color: Colors.white, fontSize: 11),
                         ),
                       ],

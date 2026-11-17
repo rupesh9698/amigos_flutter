@@ -16,6 +16,10 @@ class CallModel {
   final DateTime createdAt;
   final List<String> receiverIds;
 
+  /// A call link: anyone with the link joins; leaving never ends it.
+  final bool isLink;
+  final String linkCode;
+
   CallModel({
     required this.id,
     required this.callerId,
@@ -27,6 +31,8 @@ class CallModel {
     required this.roomName,
     required this.createdAt,
     this.receiverIds = const [],
+    this.isLink = false,
+    this.linkCode = '',
   });
 
   factory CallModel.fromMap(Map<String, dynamic> map, String id) {
@@ -46,6 +52,8 @@ class CallModel {
           ? (map['createdAt'] as Timestamp).toDate()
           : DateTime.now(),
       receiverIds: List<String>.from(map['receiverIds'] ?? []),
+      isLink: map['isLink'] == true,
+      linkCode: (map['linkCode'] ?? '').toString(),
     );
   }
 

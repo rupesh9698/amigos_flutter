@@ -1,17 +1,22 @@
-import 'package:amigos/widgets/story/story_row.dart';
-import 'package:flutter/material.dart';
+import 'dart:async';
+
+import 'package:amigos/l10n/l10n.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import '../../../config/app_colors.dart';
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
 import '../../../config/app_routes.dart';
 import '../../../models/post_model.dart';
-import '../../../models/story_model.dart';
 import '../../../models/user_model.dart';
+import '../../../services/app_settings.dart';
 import '../../../services/firestore_service.dart';
 import '../../../services/story_service.dart';
-import '../../../widgets/post/post_card.dart';
-import '../../story/add_story_screen.dart';
-import '../../story/story_viewer_screen.dart';
+import '../../../widgets/common/animations.dart';
+import '../../post/story_viewer_screen.dart';
+import '../../../widgets/chat/conversation_tile.dart' show UserBuilder;
+import '../../../widgets/post/story_card.dart';
 
+/// The Story tab: stories from you and your friends from the last 24 hours.
 class HomeFragment extends StatefulWidget {
   const HomeFragment({super.key});
 
@@ -21,241 +26,170 @@ class HomeFragment extends StatefulWidget {
 
 class _HomeFragmentState extends State<HomeFragment> {
   final FirestoreService _firestoreService = FirestoreService();
-  final StoryService _storyService = StoryService();
   final String _currentUid = FirebaseAuth.instance.currentUser!.uid;
 
-  Future<void> _toggleLike(PostModel post) async {
-    await _firestoreService.toggleLike(
-      postId: post.id,
-      userId: _currentUid,
-      isLiked: post.isLikedBy(_currentUid),
-    );
+  StreamSubscription<List<String>>? _friendsSub;
+  StreamSubscription<List<PostModel>>? _feedSub;
+  List<String> _friends = const [];
+  List<PostModel>? _stories;
+  bool _failed = false;
+
+  /// Stories leave the tab when their 24 hours end, even if nothing else
+  /// changes on screen.
+  Timer? _clock;
+
+  @override
+  void initState() {
+    super.initState();
+    _friendsSub = _firestoreService
+        .streamFriendIds(_currentUid)
+        .listen(
+          (ids) {
+            final changed =
+                ids.length != _friends.length ||
+                !ids.toSet().containsAll(_friends);
+            if (_feedSub != null && !changed) return;
+            _friends = ids;
+            _listenFeed();
+          },
+          onError: (e) {
+            _listenFeed();
+          },
+        );
+    _clock = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) setState(() {});
+    });
   }
 
-  Future<void> _deletePost(PostModel post) async {
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Delete Post'),
-        content: const Text('This post will be permanently deleted.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
-              'Delete',
-              style: TextStyle(color: AppColors.error),
-            ),
-          ),
-        ],
-      ),
-    );
-    if (confirm == true) await _firestoreService.deletePost(post.id);
+  void _listenFeed() {
+    _feedSub?.cancel();
+    _feedSub = StoryService.instance
+        .feed([_currentUid, ..._friends])
+        .listen(
+          (stories) {
+            if (mounted) {
+              setState(() {
+                _stories = stories;
+                _failed = false;
+              });
+            }
+          },
+          onError: (e) {
+            debugPrint('story feed failed: $e');
+            if (mounted) setState(() => _failed = true);
+          },
+        );
   }
 
-  void _openStoryViewer({
-    required List<StoryModel> stories,
-    required int startIndex,
-    required Map<String, UserModel> usersMap,
-  }) {
-    Navigator.push(
-      context,
-      PageRouteBuilder(
-        opaque: false,
-        barrierColor: Colors.black,
-        pageBuilder: (_, _, _) => StoryViewerScreen(
-          stories: stories,
-          initialUserIndex: startIndex,
-          usersMap: usersMap,
+  @override
+  void dispose() {
+    _friendsSub?.cancel();
+    _feedSub?.cancel();
+    _clock?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final all = _stories;
+    if (all == null) {
+      if (_failed) {
+        return EmptyState(
+          icon: Icons.cloud_off_rounded,
+          title: 'Something went wrong.'.tr,
+          message: 'Check your connection and try again.'.tr,
+        );
+      }
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    // Rebuild when someone is muted or unmuted.
+    final settings = context.watch<AppSettings>();
+    final blocked = settings.blocked;
+    final muted = settings.mutedStories;
+    final stories = all
+        .where(
+          (s) =>
+              s.isLive &&
+              !blocked.contains(s.userId) &&
+              (s.userId == _currentUid || !muted.contains(s.userId)),
+        )
+        .toList();
+
+    // The viewer plays one person after another, each oldest first.
+    final order = <String>[];
+    final byUser = <String, List<PostModel>>{};
+    for (final s in stories) {
+      if (!byUser.containsKey(s.userId)) order.add(s.userId);
+      byUser.putIfAbsent(s.userId, () => []).add(s);
+    }
+    final groups = [
+      for (final uid in order)
+        StoryGroup(
+          uid,
+          byUser[uid]!..sort((a, b) => a.createdAt.compareTo(b.createdAt)),
         ),
-        transitionsBuilder: (_, animation, _, child) =>
-            FadeTransition(opacity: animation, child: child),
-      ),
-    );
-  }
+    ];
+    void open(PostModel story) {
+      final g = order.indexOf(story.userId);
+      StoryViewerScreen.open(
+        context,
+        groups,
+        group: g,
+        story: groups[g].stories.indexWhere((s) => s.id == story.id),
+      );
+    }
 
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: AppColors.background,
-      // ← FAB removed
-      body: StreamBuilder<List<String>>(
-        stream: _firestoreService.streamFriendIds(_currentUid),
-        builder: (context, friendSnap) {
-          final friendIds = friendSnap.data ?? [];
-
-          return StreamBuilder<List<PostModel>>(
-            stream: _firestoreService.streamHomeFeedPosts(
-              currentUid: _currentUid,
-              friendIds: friendIds,
-            ),
-            builder: (context, postsSnap) {
-              if (postsSnap.connectionState == ConnectionState.waiting &&
-                  !postsSnap.hasData) {
-                return const Center(child: CircularProgressIndicator());
-              }
-
-              if (postsSnap.hasError) {
-                return const Center(child: Text('Something went wrong.'));
-              }
-
-              final posts = postsSnap.data ?? [];
-
-              return CustomScrollView(
-                slivers: [
-                  // ── Stories Row ──────────────────────────────────────
-                  SliverToBoxAdapter(
-                    child: StoriesRow(
-                      currentUid: _currentUid,
-                      storyService: _storyService,
-                      firestoreService: _firestoreService,
-                      onStoryTap: (stories, index, usersMap) =>
-                          _openStoryViewer(
-                            stories: stories,
-                            startIndex: index,
-                            usersMap: usersMap,
-                          ),
-                      onAddStory: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => const AddStoryScreen(),
-                        ),
-                      ),
-                    ),
-                  ),
-
-                  // ── Divider ──────────────────────────────────────────
-                  const SliverToBoxAdapter(child: Divider(height: 1)),
-
-                  // ── Posts ────────────────────────────────────────────
-                  if (posts.isEmpty)
-                    SliverFillRemaining(
-                      hasScrollBody: false,
-                      child: Center(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(
-                              Icons.photo_library_outlined,
-                              size: 72,
-                              color: AppColors.textSecondary.withValues(
-                                alpha: 0.5,
-                              ),
-                            ),
-                            const SizedBox(height: 16),
-                            const Text(
-                              'No Posts Yet',
-                              style: TextStyle(
-                                fontSize: 20,
-                                fontWeight: FontWeight.w600,
-                                color: AppColors.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            const Text(
-                              'Add friends and share posts\nto see them here.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(color: AppColors.textSecondary),
-                            ),
-                          ],
-                        ),
-                      ),
-                    )
-                  else
-                    SliverList(
-                      delegate: SliverChildBuilderDelegate((context, index) {
-                        final post = posts[index];
-                        return FutureBuilder<UserModel?>(
-                          future: _firestoreService.getUser(post.userId),
-                          builder: (context, userSnap) {
-                            final author = userSnap.data;
-                            if (author == null) return _PostPlaceholder();
-                            return PostCard(
-                              post: post,
-                              author: author,
-                              currentUid: _currentUid,
-                              onLikeTap: () => _toggleLike(post),
-                              onCommentTap: () => Navigator.pushNamed(
-                                context,
-                                AppRoutes.postDetails,
-                                arguments: post.id,
-                              ),
-                              onLikeCountTap: () => Navigator.pushNamed(
-                                context,
-                                AppRoutes.postLikedBy,
-                                arguments: post.id,
-                              ),
-                              onDeleteTap: post.userId == _currentUid
-                                  ? () => _deletePost(post)
-                                  : null,
-                            );
-                          },
-                        );
-                      }, childCount: posts.length),
-                    ),
-                ],
-              );
-            },
-          );
-        },
-      ),
-    );
-  }
-}
-
-// ── Post placeholder ──────────────────────────────────────────────────────────
-class _PostPlaceholder extends StatelessWidget {
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 4),
-      color: Colors.white,
-      child: Column(
+    if (stories.isEmpty) {
+      return ListView(
+        // Scrollable so pull-to-refresh style gestures still feel alive.
         children: [
-          Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(
-              children: [
-                const CircleAvatar(
-                  radius: 20,
-                  backgroundColor: AppColors.divider,
-                ),
-                const SizedBox(width: 10),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Container(
-                      width: 120,
-                      height: 12,
-                      decoration: BoxDecoration(
-                        color: AppColors.divider,
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Container(
-                      width: 72,
-                      height: 10,
-                      decoration: BoxDecoration(
-                        color: AppColors.divider.withValues(alpha: 0.6),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
+          SizedBox(height: MediaQuery.sizeOf(context).height * 0.16),
+          EmptyState(
+            icon: Icons.auto_stories_outlined,
+            title: 'No stories yet'.tr,
+            message:
+                'Stories from you and your friends show here for 24 hours.'.tr,
+          ),
+          const SizedBox(height: 16),
+          Center(
+            child: ElevatedButton.icon(
+              onPressed: () => Navigator.pushNamed(context, AppRoutes.addPost),
+              icon: const Icon(Icons.add),
+              label: Text('Create story'.tr),
+              style: ElevatedButton.styleFrom(minimumSize: const Size(180, 46)),
             ),
           ),
-          AspectRatio(
-            aspectRatio: 1,
-            child: Container(color: AppColors.divider.withValues(alpha: 0.4)),
-          ),
-          const SizedBox(height: 12),
         ],
+      );
+    }
+
+    return ListView.builder(
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.paddingOf(context).bottom + 24,
       ),
+      itemCount: stories.length,
+      itemBuilder: (context, index) {
+        final story = stories[index];
+        // The card shows at once; the author's name and photo fill in from
+        // their live profile (saved copy first, then the server).
+        return UserBuilder(
+          key: ValueKey(story.id),
+          uid: story.userId,
+          builder: (context, author) => StoryCard(
+            post: story,
+            author:
+                author ??
+                UserModel(
+                  uid: story.userId,
+                  name: '',
+                  createdAt: story.createdAt,
+                ),
+            currentUid: _currentUid,
+            onOpen: () => open(story),
+          ),
+        );
+      },
     );
   }
 }

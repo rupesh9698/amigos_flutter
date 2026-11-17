@@ -1,231 +1,429 @@
-import 'dart:io';
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
-import 'package:flutter/material.dart';
-import 'package:uuid/uuid.dart';
-import 'package:video_compress/video_compress.dart';
-import 'package:video_thumbnail/video_thumbnail.dart';
-import '../models/story_model.dart';
-import 'package:flutter_image_compress/flutter_image_compress.dart';
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/message_model.dart';
+import '../models/post_model.dart';
+
+import 'app_settings.dart';
+import 'chat_repository.dart';
+
+/// Why a reply or like could not be delivered to the story's owner.
+class StoryChatUnavailable implements Exception {
+  const StoryChatUnavailable();
+}
+
+/// Stories.
+///
+/// * A story is visible to friends in the Story tab for 24 hours.
+/// * Its owner may keep it on their profile afterwards; otherwise it is
+///   deleted (hidden by the app at once, removed from the server by the
+///   hourly clean-up function).
+/// * Likes are private: `posts/{id}/likes/{uid}` can be read only by the
+///   person who liked and by the story's owner, so nobody else sees a count.
+/// * Replies and likes reach the owner as end-to-end encrypted chat messages,
+///   so nobody else sees them either.
 class StoryService {
+  StoryService._();
+  static final StoryService instance = StoryService._();
+
   final FirebaseFirestore _db = FirebaseFirestore.instance;
-  final FirebaseStorage _storage = FirebaseStorage.instance;
-  final Uuid _uuid = const Uuid();
 
-  // ── Upload story media ─────────────────────────────────────────────────────
-  Future<Map<String, String?>> uploadStoryMedia({
-    required File file,
-    required String userId,
-    required bool isVideo,
-    Function(double)? onProgress,
-    VoidCallback? onCompressing,
+  String get _me => FirebaseAuth.instance.currentUser?.uid ?? '';
+
+  CollectionReference<Map<String, dynamic>> get _posts =>
+      _db.collection('stories');
+
+  CollectionReference<Map<String, dynamic>> _likes(String postId) =>
+      _posts.doc(postId).collection('likes');
+
+  CollectionReference<Map<String, dynamic>> _views(String postId) =>
+      _posts.doc(postId).collection('views');
+
+  static List<PostModel> _parse(QuerySnapshot<Map<String, dynamic>> snap) =>
+      snap.docs.map((d) => PostModel.fromMap(d.data(), d.id)).toList();
+
+  // ── Creating ───────────────────────────────────────────────────────────────
+
+  /// Shares a story. [mediaUrl] for a photo / video, or [text] (with a
+  /// background and font) for a text story. Close friends only: [allowed]
+  /// is the list at the time of posting.
+  Future<String> create({
+    String mediaUrl = '',
+    String description = '',
+    bool isVideo = false,
+    required bool keep,
+    String? thumbnailUrl,
+    String text = '',
+    int bg = 0,
+    int font = 0,
+    bool closeFriends = false,
+    List<String> allowed = const [],
+    List<StorySticker> stickers = const [],
   }) async {
-    final fileName = _uuid.v4();
-    String mediaUrl = '';
-    String? thumbnailUrl;
-
-    if (isVideo) {
-      onCompressing?.call();
-      // existing video compression code unchanged
-      try {
-        await VideoCompress.cancelCompression();
-      } catch (_) {}
-      final compressed = await VideoCompress.compressVideo(
-        file.path,
-        quality: VideoQuality.MediumQuality,
-        deleteOrigin: false,
-        includeAudio: true,
-      );
-      final fileToUpload =
-          (compressed?.file != null &&
-              (await compressed!.file!.length()) < (await file.length()))
-          ? compressed.file!
-          : file;
-
-      final ref = _storage.ref().child('stories/$userId/$fileName.mp4');
-      final task = ref.putFile(
-        fileToUpload,
-        SettableMetadata(contentType: 'video/mp4'),
-      );
-      if (onProgress != null) {
-        task.snapshotEvents.listen((s) {
-          if (s.totalBytes > 0) onProgress(s.bytesTransferred / s.totalBytes);
-        });
-      }
-      await task;
-      mediaUrl = await ref.getDownloadURL();
-
-      final thumbBytes = await VideoThumbnail.thumbnailData(
-        video: file.path,
-        imageFormat: ImageFormat.JPEG,
-        maxWidth: 512,
-        quality: 75,
-      );
-      if (thumbBytes != null) {
-        final thumbRef = _storage.ref().child(
-          'stories/$userId/${fileName}_thumb.jpg',
-        );
-        await thumbRef.putData(
-          thumbBytes,
-          SettableMetadata(contentType: 'image/jpeg'),
-        );
-        thumbnailUrl = await thumbRef.getDownloadURL();
-      }
-    } else {
-      // ── Compress image before upload ────────────────────────────────
-      final originalSize = await file.length();
-      File fileToUpload = file;
-
-      if (originalSize > 500 * 1024) {
-        // compress if > 500KB
-        try {
-          final compressed = await FlutterImageCompress.compressAndGetFile(
-            file.path,
-            '${file.parent.path}/${fileName}_compressed.jpg',
-            quality: 80,
-            minWidth: 1080,
-            minHeight: 1920,
-            keepExif: false,
-          );
-          if (compressed != null) {
-            final compressedSize = await compressed.length();
-            if (compressedSize < originalSize) {
-              fileToUpload = File(compressed.path);
-            }
-          }
-        } catch (_) {}
-      }
-
-      final ref = _storage.ref().child('stories/$userId/$fileName.jpg');
-      final task = ref.putFile(
-        fileToUpload,
-        SettableMetadata(contentType: 'image/jpeg'),
-      );
-      if (onProgress != null) {
-        task.snapshotEvents.listen((s) {
-          if (s.totalBytes > 0) onProgress(s.bytesTransferred / s.totalBytes);
-        });
-      }
-      await task;
-      mediaUrl = await ref.getDownloadURL();
-    }
-
-    return {'mediaUrl': mediaUrl, 'thumbnailUrl': thumbnailUrl};
+    final ref = await _posts.add({
+      'userId': _me,
+      'imageUrl': mediaUrl,
+      'description': description.trim(),
+      'isVideo': isVideo,
+      'thumbnailUrl': ?thumbnailUrl,
+      if (text.isNotEmpty) ...{'text': text.trim(), 'bg': bg, 'font': font},
+      'keep': keep,
+      'audience': closeFriends ? 'close' : 'friends',
+      if (closeFriends) 'allowed': allowed,
+      if (stickers.isNotEmpty) 'stickers': stickers,
+      // Only stories that are not kept carry a deletion time; the clean-up
+      // function removes exactly the documents that have one.
+      if (!keep)
+        'deleteAt': Timestamp.fromDate(DateTime.now().add(PostModel.life)),
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+    return ref.id;
   }
 
-  // ── Add a story item ───────────────────────────────────────────────────────
-  Future<void> addStory({
-    required String userId,
-    required String mediaUrl,
-    String? thumbnailUrl,
-    required StoryMediaType mediaType,
-    int duration = 5,
-  }) async {
-    final now = DateTime.now();
-    final expiresAt = now.add(const Duration(hours: 24));
+  /// Live poll votes of [storyId] (voter uid → option).
+  Stream<Map<String, int>> votes(String storyId) =>
+      _posts.doc(storyId).snapshots().map((d) {
+        final raw = (d.data()?['votes'] as Map?) ?? const {};
+        return {
+          for (final e in raw.entries)
+            e.key.toString(): (e.value as num).toInt(),
+        };
+      });
 
-    await _db.collection('stories').doc(userId).set({
-      'userId': userId,
-      'updatedAt': Timestamp.fromDate(now),
-    }, SetOptions(merge: true));
+  /// Answers a poll sticker.
+  Future<void> vote(PostModel story, int option) =>
+      _posts.doc(story.id).update({'votes.$_me': option});
 
-    await _db.collection('stories').doc(userId).collection('items').add({
-      'mediaUrl': mediaUrl,
-      'thumbnailUrl': ?thumbnailUrl,
-      'mediaType': mediaType.name,
-      'createdAt': Timestamp.fromDate(now),
-      'expiresAt': Timestamp.fromDate(expiresAt),
-      'viewedBy': [],
-      'duration': duration,
+  /// Keep a story on the profile after its 24 hours, or let it go.
+  Future<void> setKeep(PostModel post, bool keep) =>
+      _posts.doc(post.id).update({
+        'keep': keep,
+        'deleteAt': keep
+            ? FieldValue.delete()
+            : Timestamp.fromDate(post.expiresAt),
+      });
+
+  Future<void> delete(PostModel post) async {
+    try {
+      final batch = _db.batch();
+      for (final rows in [
+        await _likes(post.id).get(),
+        await _views(post.id).get(),
+      ]) {
+        for (final doc in rows.docs) {
+          batch.delete(doc.reference);
+        }
+      }
+      await batch.commit();
+    } catch (_) {
+      // The clean-up function sweeps leftovers.
+    }
+    await _posts.doc(post.id).delete();
+    for (final url in [post.imageUrl, post.thumbnailUrl]) {
+      if (url == null || url.isEmpty) continue;
+      try {
+        await FirebaseStorage.instance.refFromURL(url).delete();
+      } catch (_) {}
+    }
+  }
+
+  // ── Reading ────────────────────────────────────────────────────────────────
+
+  /// Live stories (last 24 hours) of [uids], newest first: those shared with
+  /// all friends, plus close-friends stories that include this user, plus
+  /// this user's own.
+  Stream<List<PostModel>> feed(List<String> uids) {
+    final ids = uids.toSet().toList();
+    if (ids.isEmpty) return Stream.value(const []);
+    final since = Timestamp.fromDate(DateTime.now().subtract(PostModel.life));
+
+    // `whereIn` takes at most 30 values: one query per 30 people, merged.
+    final queries = <Query<Map<String, dynamic>>>[
+      for (var i = 0; i < ids.length; i += 30)
+        _posts
+            .where(
+              'userId',
+              whereIn: ids.sublist(
+                i,
+                i + 30 > ids.length ? ids.length : i + 30,
+              ),
+            )
+            .where('audience', isEqualTo: 'friends')
+            .where('createdAt', isGreaterThan: since)
+            .orderBy('createdAt', descending: true),
+      // Close-friends stories this user is allowed to see.
+      _posts
+          .where('allowed', arrayContains: _me)
+          .where('createdAt', isGreaterThan: since)
+          .orderBy('createdAt', descending: true),
+      // This user's own (any audience).
+      _posts
+          .where('userId', isEqualTo: _me)
+          .where('createdAt', isGreaterThan: since)
+          .orderBy('createdAt', descending: true),
+    ];
+    final latest = List<List<PostModel>?>.filled(queries.length, null);
+    final subs = <StreamSubscription<dynamic>>[];
+    late final StreamController<List<PostModel>> out;
+
+    void emit() {
+      if (latest.any((l) => l == null)) return;
+      final byId = <String, PostModel>{
+        for (final l in latest)
+          for (final p in l!)
+            if (ids.contains(p.userId)) p.id: p,
+      };
+      out.add(
+        byId.values.toList()
+          ..sort((a, b) => b.createdAt.compareTo(a.createdAt)),
+      );
+    }
+
+    out = StreamController<List<PostModel>>(
+      onListen: () {
+        for (var i = 0; i < queries.length; i++) {
+          subs.add(
+            queries[i].snapshots().listen((snap) {
+              latest[i] = _parse(snap);
+              emit();
+            }, onError: out.addError),
+          );
+        }
+      },
+      onCancel: () async {
+        for (final s in subs) {
+          await s.cancel();
+        }
+      },
+    );
+    return out.stream;
+  }
+
+  /// Everything of [uid] that belongs on their profile: live stories and the
+  /// ones they kept. Newest first.
+  Stream<List<PostModel>> ofUser(String uid) {
+    var query = _posts.where('userId', isEqualTo: uid);
+    // Someone else's profile: only stories shared with all friends.
+    if (uid != _me) query = query.where('audience', isEqualTo: 'friends');
+    return query
+        .orderBy('createdAt', descending: true)
+        .snapshots()
+        .map((snap) => _parse(snap).where((p) => p.onProfile).toList());
+  }
+
+  /// Several stories by id (highlights), in the given order.
+  Future<List<PostModel>> byIds(List<String> ids) async {
+    final out = <PostModel>[];
+    for (final id in ids) {
+      try {
+        final doc = await _posts.doc(id).get();
+        final data = doc.data();
+        if (data != null) out.add(PostModel.fromMap(data, doc.id));
+      } catch (_) {
+        // Deleted, or not shared with this user.
+      }
+    }
+    return out;
+  }
+
+  // ── Highlights ─────────────────────────────────────────────────────────────
+
+  CollectionReference<Map<String, dynamic>> _highlights(String uid) =>
+      _db.collection('highlights').doc(uid).collection('list');
+
+  Stream<List<Highlight>> highlightsOf(String uid) => _highlights(uid)
+      .orderBy('createdAt', descending: true)
+      .snapshots()
+      .map((snap) => snap.docs.map(Highlight.fromDoc).toList());
+
+  /// Adds [story] to the highlight [title] (created if new). Highlights need
+  /// the story to stay, so it is kept on the profile.
+  Future<void> addToHighlight(PostModel story, String title) async {
+    if (!story.keep) await setKeep(story, true);
+    final existing = await _highlights(
+      _me,
+    ).where('title', isEqualTo: title).limit(1).get();
+    if (existing.docs.isNotEmpty) {
+      await existing.docs.first.reference.update({
+        'storyIds': FieldValue.arrayUnion([story.id]),
+        'cover': story.isText ? '' : story.coverUrl,
+      });
+    } else {
+      await _highlights(_me).add({
+        'title': title.trim(),
+        'storyIds': [story.id],
+        'cover': story.isText ? '' : story.coverUrl,
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+    }
+  }
+
+  Future<void> deleteHighlight(String id) => _highlights(_me).doc(id).delete();
+
+  Stream<PostModel?> one(String postId) =>
+      _posts.doc(postId).snapshots().map((snap) {
+        final data = snap.data();
+        return data == null ? null : PostModel.fromMap(data, snap.id);
+      });
+
+  // ── Views (private: only the owner sees who viewed) ───────────────────────
+
+  /// Stories this app already counted a view for (one write per story).
+  final Set<String> _seen = {};
+
+  /// Stories the user has looked at on this phone (drives the ring colour on
+  /// chat avatars: coloured = something new, grey = all seen).
+  final ValueNotifier<Set<String>> seenIds = ValueNotifier(const {});
+  bool _seenLoaded = false;
+
+  Future<void> loadSeen() async {
+    if (_seenLoaded || _me.isEmpty) return;
+    _seenLoaded = true;
+    final prefs = await SharedPreferences.getInstance();
+    seenIds.value = (prefs.getStringList('story_seen_$_me') ?? const [])
+        .toSet();
+  }
+
+  Future<void> _rememberSeen(String id) async {
+    if (seenIds.value.contains(id)) return;
+    final next = {...seenIds.value, id};
+    seenIds.value = next;
+    final prefs = await SharedPreferences.getInstance();
+    // Stories live a day: the last few hundred ids are plenty.
+    final list = next.toList();
+    await prefs.setStringList(
+      'story_seen_$_me',
+      list.length > 400 ? list.sublist(list.length - 400) : list,
+    );
+  }
+
+  /// Forget the previous account's state.
+  void reset() {
+    _seen.clear();
+    _seenLoaded = false;
+    seenIds.value = const {};
+  }
+
+  /// Counts the signed-in user as having seen [post] (not for one's own).
+  void markSeen(PostModel post) {
+    if (post.userId == _me || _me.isEmpty || !post.isLive) return;
+    unawaited(_rememberSeen(post.id));
+    if (!_seen.add(post.id)) return;
+    _views(
+      post.id,
+    ).doc(_me).set({'at': FieldValue.serverTimestamp()}).catchError((Object e) {
+      _seen.remove(post.id); // try again next time it is shown
+      debugPrint('story view not recorded: $e');
     });
   }
 
-  // ── Mark story as viewed ───────────────────────────────────────────────────
-  Future<void> markViewed({
-    required String storyUserId,
-    required String storyItemId,
-    required String viewerId,
-  }) async {
-    await _db
-        .collection('stories')
-        .doc(storyUserId)
-        .collection('items')
-        .doc(storyItemId)
-        .update({
-          'viewedBy': FieldValue.arrayUnion([viewerId]),
-        });
-  }
+  /// Who viewed [post], newest first. Only its owner may read this.
+  Stream<List<String>> viewers(PostModel post) => _views(post.id)
+      .orderBy('at', descending: true)
+      .snapshots()
+      .map(
+        (snap) => snap.docs
+            .map((d) => d.id)
+            .where((id) => id != post.userId)
+            .toList(),
+      );
 
-  /// Stream stories for a single user
-  Stream<StoryModel> streamUserStory(String userId) {
-    final now = Timestamp.fromDate(DateTime.now());
+  // ── Likes (private) ────────────────────────────────────────────────────────
 
-    return _db
-        .collection('stories')
-        .doc(userId)
-        .collection('items')
-        .where('expiresAt', isGreaterThan: now)
-        .orderBy('expiresAt')
-        .orderBy('createdAt')
-        .snapshots()
-        .handleError((error) {
-          // Index not ready yet — return empty
-          debugPrint('Story stream error for $userId: $error');
-        })
-        .map(
-          (snap) => StoryModel(
-            userId: userId,
-            items: snap.docs
-                .map((doc) => StoryItemModel.fromMap(doc.data(), doc.id))
-                .where((s) => !s.isExpired)
-                .toList(),
-          ),
-        );
-  }
+  Stream<bool> likedByMe(String postId) =>
+      _likes(postId).doc(_me).snapshots().map((d) => d.exists);
 
-  // ── Stream only current user's stories ────────────────────────────────────
-  Stream<StoryModel> streamMyStory(String userId) {
-    return _db
-        .collection('stories')
-        .doc(userId)
-        .collection('items')
-        .where('expiresAt', isGreaterThan: Timestamp.fromDate(DateTime.now()))
-        .orderBy('expiresAt')
-        .orderBy('createdAt')
-        .snapshots()
-        .map(
-          (snap) => StoryModel(
-            userId: userId,
-            items: snap.docs
-                .map((doc) => StoryItemModel.fromMap(doc.data(), doc.id))
-                .where((s) => !s.isExpired)
-                .toList(),
-          ),
-        );
-  }
+  /// Who liked [post]. Only its owner is allowed to read this.
+  Stream<List<String>> likers(PostModel post) => _likes(
+    post.id,
+  ).snapshots().map((snap) => snap.docs.map((d) => d.id).toList());
 
-  // ── Delete a story item ────────────────────────────────────────────────────
-  Future<void> deleteStoryItem({
-    required String userId,
-    required String storyItemId,
-    required String mediaUrl,
-    String? thumbnailUrl,
-  }) async {
-    await _db
-        .collection('stories')
-        .doc(userId)
-        .collection('items')
-        .doc(storyItemId)
-        .delete();
+  /// Likes or unlikes [post]. The first like also tells the owner in chat.
+  Future<void> setLiked(PostModel post, bool liked) async {
+    final ref = _likes(post.id).doc(_me);
+    if (!liked) {
+      await ref.delete();
+      return;
+    }
+    await ref.set({'at': FieldValue.serverTimestamp()});
+    if (post.userId == _me) return;
 
+    // Once per story, however often the heart is toggled.
+    final prefs = await SharedPreferences.getInstance();
+    final key = 'story_like_told_$_me';
+    final told = prefs.getStringList(key) ?? [];
+    if (told.contains(post.id)) return;
     try {
-      await _storage.refFromURL(mediaUrl).delete();
-    } catch (_) {}
-    if (thumbnailUrl != null) {
-      try {
-        await _storage.refFromURL(thumbnailUrl).delete();
-      } catch (_) {}
+      await _toChat(post, '❤️ Liked your story', like: true);
+      told.add(post.id);
+      if (told.length > 300) told.removeRange(0, told.length - 300);
+      await prefs.setStringList(key, told);
+    } catch (e) {
+      debugPrint('story like message not sent: $e');
     }
   }
+
+  // ── Replies (private, in chat) ─────────────────────────────────────────────
+
+  /// Sends [text] to the story's owner as a chat message that quotes the
+  /// story. Throws [StoryChatUnavailable] if they cannot be messaged.
+  Future<void> reply(PostModel post, String text) => _toChat(post, text.trim());
+
+  Future<void> _toChat(PostModel post, String text, {bool like = false}) async {
+    final owner = post.userId;
+    if (owner.isEmpty ||
+        owner == _me ||
+        AppSettings.instance.blocked.contains(owner) ||
+        !await ChatRepository.instance.canMessage(owner)) {
+      throw const StoryChatUnavailable();
+    }
+    await ChatRepository.instance.send(
+      convId: ChatRepository.chatIdFor(_me, owner),
+      isGroup: false,
+      recipients: [owner],
+      type: MessageType.text,
+      text: text,
+      // Shown above the message in the chat (see `StoryQuote`).
+      extra: {
+        'story': {
+          'id': post.id,
+          'u': post.coverUrl,
+          'v': post.isVideo,
+          if (post.isText) ...{
+            't': post.text.length > 80 ? post.text.substring(0, 80) : post.text,
+            'bg': post.bgColor,
+            'f': post.font,
+          },
+          'like': ?(like ? true : null),
+        },
+      },
+    );
+  }
+}
+
+/// A named collection of kept stories on a profile.
+class Highlight {
+  final String id;
+  final String title;
+  final List<String> storyIds;
+  final String cover;
+  const Highlight({
+    required this.id,
+    required this.title,
+    required this.storyIds,
+    required this.cover,
+  });
+
+  factory Highlight.fromDoc(QueryDocumentSnapshot<Map<String, dynamic>> d) =>
+      Highlight(
+        id: d.id,
+        title: (d.data()['title'] ?? '').toString(),
+        storyIds: List<String>.from(d.data()['storyIds'] ?? const []),
+        cover: (d.data()['cover'] ?? '').toString(),
+      );
 }

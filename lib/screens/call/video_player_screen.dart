@@ -3,14 +3,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
 import '../../config/app_colors.dart';
-import 'package:gal/gal.dart';
-import 'package:http/http.dart' as http;
-import 'package:path_provider/path_provider.dart';
 
 class VideoPlayerScreen extends StatefulWidget {
   final String videoUrl;
 
-  const VideoPlayerScreen({super.key, required this.videoUrl});
+  /// A copy already saved on this device — played instead of streaming.
+  final String? localPath;
+
+  const VideoPlayerScreen({super.key, required this.videoUrl, this.localPath});
 
   @override
   State<VideoPlayerScreen> createState() => _VideoPlayerScreenState();
@@ -21,8 +21,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   bool _isInitialized = false;
   bool _showControls = true;
   bool _isBuffering = false;
-  bool _isDownloading = false;
-  String? _downloadMessage;
 
   @override
   void initState() {
@@ -36,7 +34,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   }
 
   Future<void> _initializePlayer() async {
-    _controller = VideoPlayerController.networkUrl(Uri.parse(widget.videoUrl));
+    final local = widget.localPath;
+    _controller = local != null && File(local).existsSync()
+        ? VideoPlayerController.file(File(local))
+        : VideoPlayerController.networkUrl(Uri.parse(widget.videoUrl));
 
     await _controller.initialize();
     _controller.addListener(_onPlayerChanged);
@@ -78,35 +79,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     final minutes = duration.inMinutes.remainder(60).toString().padLeft(2, '0');
     final seconds = duration.inSeconds.remainder(60).toString().padLeft(2, '0');
     return '$minutes:$seconds';
-  }
-
-  Future<void> _downloadVideo() async {
-    if (_isDownloading) return;
-    setState(() {
-      _isDownloading = true;
-      _downloadMessage = null;
-    });
-
-    try {
-      final response = await http.get(Uri.parse(widget.videoUrl));
-      // Save to temp file then to gallery
-      final tempDir = await getTemporaryDirectory();
-      final tempFile = File(
-        '${tempDir.path}/amigos_video_${DateTime.now().millisecondsSinceEpoch}.mp4',
-      );
-      await tempFile.writeAsBytes(response.bodyBytes);
-      await Gal.putVideo(tempFile.path);
-
-      if (mounted) {
-        setState(() => _downloadMessage = 'Video saved to gallery ✅');
-      }
-    } catch (e) {
-      if (mounted) setState(() => _downloadMessage = 'Failed to save video');
-    } finally {
-      if (mounted) setState(() => _isDownloading = false);
-      await Future.delayed(const Duration(seconds: 2));
-      if (mounted) setState(() => _downloadMessage = null);
-    }
   }
 
   @override
@@ -176,23 +148,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                                 color: Colors.white,
                               ),
                               onPressed: () => Navigator.pop(context),
-                            ),
-                            const Spacer(),
-                            IconButton(
-                              icon: _isDownloading
-                                  ? const SizedBox(
-                                      width: 20,
-                                      height: 20,
-                                      child: CircularProgressIndicator(
-                                        color: Colors.white,
-                                        strokeWidth: 2,
-                                      ),
-                                    )
-                                  : const Icon(
-                                      Icons.download,
-                                      color: Colors.white,
-                                    ),
-                              onPressed: _isDownloading ? null : _downloadVideo,
                             ),
                           ],
                         ),
@@ -318,27 +273,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                 ),
               ),
             ),
-            if (_downloadMessage != null)
-              Positioned(
-                bottom: MediaQuery.of(context).padding.bottom + 80,
-                left: 24,
-                right: 24,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.black87,
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: Text(
-                    _downloadMessage!,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(color: Colors.white, fontSize: 14),
-                  ),
-                ),
-              ),
           ],
         ),
       ),

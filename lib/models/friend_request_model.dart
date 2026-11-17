@@ -23,7 +23,7 @@ class FriendRequestModel {
       senderId: map['senderId'] ?? '',
       receiverId: map['receiverId'] ?? '',
       status: FriendRequestStatus.values.firstWhere(
-            (e) => e.name == (map['status'] ?? 'pending'),
+        (e) => e.name == (map['status'] ?? 'pending'),
         orElse: () => FriendRequestStatus.pending,
       ),
       timestamp: map['timestamp'] != null

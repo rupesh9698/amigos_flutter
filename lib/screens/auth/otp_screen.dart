@@ -1,11 +1,16 @@
+import 'package:amigos/l10n/l10n.dart';
 import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:pinput/pinput.dart';
 import 'package:provider/provider.dart';
 import 'package:sms_autofill/sms_autofill.dart';
+
 import '../../config/app_colors.dart';
-import '../../config/app_routes.dart';
 import '../../providers/auth_provider.dart';
+import '../../services/sign_in_flow.dart';
+import '../../widgets/common/animations.dart';
 
 class OtpScreen extends StatefulWidget {
   const OtpScreen({super.key});
@@ -15,57 +20,111 @@ class OtpScreen extends StatefulWidget {
 }
 
 class _OtpScreenState extends State<OtpScreen> with CodeAutoFill {
+  static const int _resendSeconds = 60;
+
   final TextEditingController _pinController = TextEditingController();
   final FocusNode _focusNode = FocusNode();
 
-  late String _phoneNumber;
-  late String _displayNumber;
+  String _phoneNumber = '';
+  String _displayNumber = '';
+  bool _argsRead = false;
 
   bool _isVerifying = false;
-  int _resendCountdown = 60;
+  bool _navigated = false;
+  bool _hasError = false;
+  bool _autoFilled = false;
+
+  int _resendCountdown = _resendSeconds;
   Timer? _countdownTimer;
+
+  AuthProvider? _auth;
 
   @override
   void initState() {
     super.initState();
     _startCountdown();
-    Future.delayed(const Duration(milliseconds: 300), _listenForSms);
+    _startSmsListener();
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final args =
-        ModalRoute.of(context)?.settings.arguments as Map<String, String>?;
-    _phoneNumber = args?['phoneNumber'] ?? '';
-    _displayNumber = args?['displayNumber'] ?? _phoneNumber;
+    if (!_argsRead) {
+      _argsRead = true;
+      final args = ModalRoute.of(context)?.settings.arguments;
+      if (args is Map) {
+        _phoneNumber = (args['phoneNumber'] ?? '').toString();
+        _displayNumber = (args['displayNumber'] ?? _phoneNumber).toString();
+      }
+    }
+    if (_auth == null) {
+      _auth = context.read<AuthProvider>();
+      _auth!.addListener(_onAuthChanged);
+      _auth!.autoRetrievedCode.addListener(_onFirebaseAutoCode);
+      // Firebase may have finished before this screen was even built.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _onFirebaseAutoCode();
+        _onAuthChanged();
+      });
+    }
   }
 
-  void _listenForSms() async {
+  // ── SMS Retriever API (Android) ────────────────────────────────────────────
+  // The mixin's listenForCode() both starts the retriever AND subscribes to
+  // its stream; calling SmsAutoFill().listenForCode() directly (as before)
+  // started the retriever but nobody was listening for the result.
+  void _startSmsListener() {
     try {
-      await SmsAutoFill().listenForCode();
+      cancel();
+      listenForCode(smsCodeRegexPattern: r'\d{6}');
     } catch (e) {
-      debugPrint('SMS autofill error: $e');
+      debugPrint('SMS retriever error: $e');
     }
   }
 
   @override
   void codeUpdated() {
-    // Called automatically when any 6-digit code SMS arrives
-    if (!mounted) return;
-    final receivedCode = code;
-    if (receivedCode != null && receivedCode.length == 6) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          _pinController.setText(receivedCode);
-          _verifyOtp(receivedCode);
-        }
-      });
+    final received = code;
+    if (!mounted || received == null) return;
+    final digits = received.replaceAll(RegExp(r'\D'), '');
+    if (digits.length == 6) _applyAutoCode(digits);
+  }
+
+  /// Firebase's own instant verification read the SMS.
+  void _onFirebaseAutoCode() {
+    final sms = _auth?.autoRetrievedCode.value;
+    if (!mounted || sms == null || sms.length != 6) return;
+    if (_pinController.text != sms) {
+      setState(() => _autoFilled = true);
+      _pinController.setText(sms);
     }
   }
 
+  void _applyAutoCode(String digits) {
+    if (_navigated) return;
+    setState(() {
+      _autoFilled = true;
+      _hasError = false;
+    });
+    if (_pinController.text != digits) {
+      // Pinput fires onCompleted → _verifyOtp.
+      _pinController.setText(digits);
+    } else {
+      _verifyOtp(digits);
+    }
+  }
+
+  /// If sign-in completes by any route while we're on screen, move on.
+  void _onAuthChanged() {
+    if (!mounted || _navigated) return;
+    if (_auth?.status == AuthStatus.authenticated && _auth!.isSignedIn) {
+      _goNext();
+    }
+  }
+
+  // ── Countdown ──────────────────────────────────────────────────────────────
   void _startCountdown() {
-    _resendCountdown = 60;
+    _resendCountdown = _resendSeconds;
     _countdownTimer?.cancel();
     _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (!mounted) {
@@ -86,127 +145,119 @@ class _OtpScreenState extends State<OtpScreen> with CodeAutoFill {
     if (_resendCountdown > 0) return;
 
     _pinController.clear();
-    setState(() {});
+    setState(() {
+      _hasError = false;
+      _autoFilled = false;
+    });
 
-    final authProvider = context.read<AuthProvider>();
-    final success = await authProvider.sendOtp(
+    final auth = _auth!;
+    final success = await auth.sendOtp(
       phoneNumber: _phoneNumber,
       isResend: true,
     );
-
-    if (!mounted) return;
+    if (!mounted || _navigated) return;
 
     if (success) {
       _startCountdown();
-      _listenForSms();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: const Text('OTP sent successfully'),
-          backgroundColor: AppColors.online,
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-          ),
-          margin: const EdgeInsets.all(12),
-        ),
-      );
-    } else if (authProvider.errorMessage.isNotEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(authProvider.errorMessage),
-          backgroundColor: AppColors.error,
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-          ),
-          margin: const EdgeInsets.all(12),
-        ),
-      );
+      _startSmsListener();
+      if (auth.status != AuthStatus.authenticated) {
+        showAppSnack(context, 'A new code is on its way'.tr, success: true);
+        _focusNode.requestFocus();
+      }
+    } else if (auth.errorMessage.isNotEmpty) {
+      showAppSnack(context, auth.errorMessage, error: true);
     }
   }
 
+  // ── Verify ─────────────────────────────────────────────────────────────────
   Future<void> _verifyOtp(String otp) async {
-    if (otp.length != 6 || _isVerifying) return;
+    if (otp.length != 6 || _isVerifying || _navigated) return;
 
-    setState(() => _isVerifying = true);
+    setState(() {
+      _isVerifying = true;
+      _hasError = false;
+    });
     FocusScope.of(context).unfocus();
 
-    final authProvider = context.read<AuthProvider>();
-    final success = await authProvider.verifyOtp(otp);
-
-    if (!mounted) return;
-    setState(() => _isVerifying = false);
+    final auth = _auth!;
+    final success = await auth.verifyOtp(otp);
+    if (!mounted || _navigated) return;
 
     if (success) {
-      // Check if profile is complete
-      final isComplete = await authProvider.checkProfileComplete();
-      if (!mounted) return;
+      await _goNext();
+      return;
+    }
 
-      if (isComplete) {
-        Navigator.pushNamedAndRemoveUntil(
-          context,
-          AppRoutes.main,
-          (route) => false,
-        );
-      } else {
-        Navigator.pushNamedAndRemoveUntil(
-          context,
-          AppRoutes.information,
-          (route) => false,
-        );
-      }
-    } else {
-      // Wrong OTP — clear and show error
-      _pinController.clear();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(authProvider.errorMessage),
-          backgroundColor: AppColors.error,
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-          ),
-          margin: const EdgeInsets.all(12),
-        ),
-      );
+    HapticFeedback.heavyImpact();
+    setState(() {
+      _isVerifying = false;
+      _hasError = true;
+      _autoFilled = false;
+    });
+    _pinController.clear();
+    _focusNode.requestFocus();
+    showAppSnack(
+      context,
+      auth.errorMessage.isEmpty
+          ? 'Could not verify the code. Please try again.'.tr
+          : auth.errorMessage,
+      error: true,
+    );
+  }
+
+  Future<void> _goNext() async {
+    if (_navigated) return;
+    _navigated = true;
+    if (mounted) setState(() => _isVerifying = true);
+
+    // Two-step PIN first: only then does this phone take the account's seat
+    // (which signs any other phone out). Then straight to the chats when
+    // this phone already has the account, else profile setup.
+    if (!await SignInFlow.finish(context)) {
+      _navigated = false;
+      if (mounted) setState(() => _isVerifying = false);
+      if (mounted && Navigator.canPop(context)) Navigator.pop(context);
     }
   }
 
   @override
   void dispose() {
+    _auth?.removeListener(_onAuthChanged);
+    _auth?.autoRetrievedCode.removeListener(_onFirebaseAutoCode);
     _countdownTimer?.cancel();
+    cancel();
+    unregisterListener();
     _pinController.dispose();
     _focusNode.dispose();
-    SmsAutoFill().unregisterListener();
     super.dispose();
   }
 
   // ── Pinput themes ──────────────────────────────────────────────────────────
   PinTheme get _defaultTheme => PinTheme(
-    width: 52,
+    width: 50,
     height: 58,
-    textStyle: const TextStyle(
+    textStyle: TextStyle(
       fontSize: 22,
       fontWeight: FontWeight.w700,
       color: AppColors.textPrimary,
     ),
     decoration: BoxDecoration(
-      color: Colors.white,
-      border: Border.all(color: AppColors.divider, width: 1.5),
-      borderRadius: BorderRadius.circular(12),
+      color: AppColors.surface,
+      border: Border.all(color: AppColors.divider, width: 1.4),
+      borderRadius: BorderRadius.circular(14),
     ),
   );
 
   PinTheme get _focusedTheme => _defaultTheme.copyWith(
     decoration: BoxDecoration(
-      color: Colors.white,
+      color: AppColors.surface,
       border: Border.all(color: AppColors.primary, width: 2),
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: BorderRadius.circular(14),
       boxShadow: [
         BoxShadow(
-          color: AppColors.primary.withValues(alpha: 0.15),
-          blurRadius: 8,
-          offset: const Offset(0, 2),
+          color: AppColors.primary.withValues(alpha: 0.18),
+          blurRadius: 10,
+          offset: const Offset(0, 3),
         ),
       ],
     ),
@@ -214,193 +265,240 @@ class _OtpScreenState extends State<OtpScreen> with CodeAutoFill {
 
   PinTheme get _submittedTheme => _defaultTheme.copyWith(
     decoration: BoxDecoration(
-      color: AppColors.primary.withValues(alpha: 0.08),
+      color: AppColors.surfaceTint,
       border: Border.all(
-        color: AppColors.primary.withValues(alpha: 0.4),
-        width: 1.5,
+        color: AppColors.primary.withValues(alpha: 0.45),
+        width: 1.4,
       ),
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: BorderRadius.circular(14),
     ),
   );
 
   PinTheme get _errorTheme => _defaultTheme.copyWith(
     decoration: BoxDecoration(
-      color: AppColors.error.withValues(alpha: 0.05),
-      border: Border.all(color: AppColors.error, width: 1.5),
-      borderRadius: BorderRadius.circular(12),
+      color: AppColors.error.withValues(alpha: 0.06),
+      border: Border.all(color: AppColors.error, width: 1.6),
+      borderRadius: BorderRadius.circular(14),
     ),
   );
 
   @override
   Widget build(BuildContext context) {
+    final canResend = _resendCountdown == 0;
+
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
-        foregroundColor: AppColors.primary,
-        elevation: 0,
+        foregroundColor: AppColors.textPrimary,
+        systemOverlayStyle: SystemUiOverlayStyle.dark,
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back_ios_new),
-          onPressed: () => Navigator.pop(context),
+          icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
+          onPressed: _isVerifying ? null : () => Navigator.pop(context),
         ),
       ),
       body: SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(horizontal: 24),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              const SizedBox(height: 24),
+              const SizedBox(height: 12),
 
-              // Lock icon
-              Container(
-                width: 80,
-                height: 80,
-                decoration: BoxDecoration(
-                  color: AppColors.primary.withValues(alpha: 0.1),
-                  shape: BoxShape.circle,
-                ),
-                child: const Icon(
-                  Icons.lock_outline,
-                  color: AppColors.primary,
-                  size: 40,
+              FadeSlideIn(
+                child: Container(
+                  width: 88,
+                  height: 88,
+                  decoration: const BoxDecoration(
+                    gradient: AppColors.brandGradient,
+                    shape: BoxShape.circle,
+                  ),
+                  child: PopSwitcher(
+                    child: Icon(
+                      _autoFilled || _navigated
+                          ? Icons.verified_user_rounded
+                          : Icons.sms_outlined,
+                      key: ValueKey(_autoFilled || _navigated),
+                      color: Colors.white,
+                      size: 40,
+                    ),
+                  ),
                 ),
               ),
 
               const SizedBox(height: 24),
 
-              const Text(
-                'Verify Phone Number',
-                style: TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.bold,
-                  color: AppColors.textPrimary,
+              FadeSlideIn(
+                index: 1,
+                child: Text(
+                  'Enter the code'.tr,
+                  style: TextStyle(
+                    fontSize: 26,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.textPrimary,
+                  ),
                 ),
               ),
 
               const SizedBox(height: 10),
 
-              RichText(
-                textAlign: TextAlign.center,
-                text: TextSpan(
-                  style: const TextStyle(
-                    fontSize: 14,
-                    color: AppColors.textSecondary,
-                  ),
-                  children: [
-                    const TextSpan(text: 'We sent a 6-digit OTP to\n'),
-                    TextSpan(
-                      text: _displayNumber,
-                      style: const TextStyle(
-                        color: AppColors.textPrimary,
-                        fontWeight: FontWeight.w600,
-                      ),
+              FadeSlideIn(
+                index: 2,
+                child: Text.rich(
+                  TextSpan(
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      height: 1.5,
+                      color: AppColors.textSecondary,
                     ),
-                  ],
+                    children: [
+                      TextSpan(text: 'We sent a 6-digit code to\n'.tr),
+                      TextSpan(
+                        text: _displayNumber,
+                        style: TextStyle(
+                          color: AppColors.textPrimary,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                  textAlign: TextAlign.center,
                 ),
               ),
 
-              const SizedBox(height: 40),
+              const SizedBox(height: 36),
 
-              // ── Pinput OTP Input ─────────────────────────────────────
-              Pinput(
-                length: 6,
-                controller: _pinController,
-                focusNode: _focusNode,
-                autofocus: true,
-                defaultPinTheme: _defaultTheme,
-                focusedPinTheme: _focusedTheme,
-                submittedPinTheme: _submittedTheme,
-                errorPinTheme: _errorTheme,
-                keyboardType: TextInputType.number,
-                pinputAutovalidateMode: PinputAutovalidateMode.onSubmit,
-                showCursor: true,
-                onCompleted: _verifyOtp,
+              FadeSlideIn(
+                index: 3,
+                child: Pinput(
+                  length: 6,
+                  controller: _pinController,
+                  focusNode: _focusNode,
+                  autofocus: true,
+                  enabled: !_isVerifying,
+                  forceErrorState: _hasError,
+                  defaultPinTheme: _defaultTheme,
+                  focusedPinTheme: _focusedTheme,
+                  submittedPinTheme: _submittedTheme,
+                  errorPinTheme: _errorTheme,
+                  keyboardType: TextInputType.number,
+                  // iOS offers the code from Messages above the keyboard.
+                  autofillHints: const [AutofillHints.oneTimeCode],
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  hapticFeedbackType: HapticFeedbackType.lightImpact,
+                  pinAnimationType: PinAnimationType.scale,
+                  showCursor: true,
+                  onChanged: (_) {
+                    if (_hasError) setState(() => _hasError = false);
+                  },
+                  onCompleted: _verifyOtp,
+                ),
               ),
 
-              const SizedBox(height: 40),
+              const SizedBox(height: 14),
 
-              // ── Verify Button ────────────────────────────────────────
+              // Status line under the boxes
               SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: ElevatedButton(
-                  onPressed: _isVerifying
-                      ? null
-                      : () => _verifyOtp(_pinController.text),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.primary,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                  ),
+                height: 22,
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 200),
                   child: _isVerifying
-                      ? const SizedBox(
-                          width: 22,
-                          height: 22,
-                          child: CircularProgressIndicator(
-                            color: Colors.white,
-                            strokeWidth: 2.5,
-                          ),
-                        )
-                      : const Text(
-                          'Verify OTP',
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                            color: Colors.white,
-                          ),
+                      ? const SizedBox.shrink(key: ValueKey('verifying'))
+                      : Row(
+                          key: ValueKey('waiting'),
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              'Waiting to detect the SMS automatically'.tr,
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: AppColors.textSecondary,
+                              ),
+                            ),
+                            SizedBox(width: 6),
+                            TypingDots(size: 4),
+                          ],
                         ),
                 ),
               ),
 
               const SizedBox(height: 28),
 
-              // ── Resend OTP ───────────────────────────────────────────
-              Consumer<AuthProvider>(
-                builder: (context, auth, _) {
-                  final loading = auth.status == AuthStatus.loading;
+              FadeSlideIn(
+                index: 4,
+                child: ElevatedButton(
+                  // Kept enabled while verifying (so it keeps its colour);
+                  // the spinner inside shows the work and taps are ignored.
+                  onPressed: () {
+                    if (_isVerifying) return;
+                    if (_pinController.text.length == 6) {
+                      _verifyOtp(_pinController.text);
+                    } else {
+                      setState(() => _hasError = true);
+                      showAppSnack(
+                        context,
+                        'Enter all 6 digits of the code'.tr,
+                        error: true,
+                      );
+                    }
+                  },
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 180),
+                    child: _isVerifying
+                        ? const SizedBox(
+                            key: ValueKey('busy'),
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.6,
+                              color: Colors.white,
+                            ),
+                          )
+                        : Text('Verify'.tr, key: const ValueKey('label')),
+                  ),
+                ),
+              ),
 
-                  return Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      const Text(
-                        "Didn't receive the OTP? ",
+              const SizedBox(height: 24),
+
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    "Didn't get the code? ",
+                    style: TextStyle(
+                      color: AppColors.textSecondary,
+                      fontSize: 14,
+                    ),
+                  ),
+                  GestureDetector(
+                    onTap: canResend && !_isVerifying ? _handleResendOtp : null,
+                    child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 200),
+                      child: Text(
+                        canResend
+                            ? 'Resend OTP'.tr
+                            : 'Resend in ${_resendCountdown}s',
+                        key: ValueKey(canResend),
                         style: TextStyle(
-                          color: AppColors.textSecondary,
                           fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                          color: canResend
+                              ? AppColors.primary
+                              : AppColors.textSecondary,
                         ),
                       ),
-                      GestureDetector(
-                        onTap: (_resendCountdown == 0 && !loading)
-                            ? _handleResendOtp
-                            : null,
-                        child: loading
-                            ? const SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: AppColors.primary,
-                                ),
-                              )
-                            : Text(
-                                _resendCountdown > 0
-                                    ? 'Resend in ${_resendCountdown}s'
-                                    : 'Resend OTP',
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w600,
-                                  color: _resendCountdown == 0
-                                      ? AppColors.primary
-                                      : AppColors.textSecondary,
-                                ),
-                              ),
-                      ),
-                    ],
-                  );
-                },
+                    ),
+                  ),
+                ],
               ),
+
+              const SizedBox(height: 16),
+
+              TextButton(
+                onPressed: _isVerifying ? null : () => Navigator.pop(context),
+                child: Text('Wrong number? Change it'.tr),
+              ),
+              const SizedBox(height: 24),
             ],
           ),
         ),

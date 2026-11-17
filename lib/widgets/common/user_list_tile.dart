@@ -1,3 +1,5 @@
+import 'list_card.dart';
+import 'package:amigos/l10n/l10n.dart';
 import 'package:flutter/material.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import '../../config/app_colors.dart';
@@ -26,88 +28,86 @@ class UserListTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListTile(
-      onTap: onTap,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      leading: Stack(
-        children: [
-          // Avatar
-          GestureDetector(
-            onTap: user.profilePic.isNotEmpty
-                ? () => Navigator.of(context).push(
-              PageRouteBuilder(
-                opaque: true,
-                barrierColor: Colors.black,
-                pageBuilder: (_, _, _) => ImagePreviewDialog(
-                  imageUrl: user.profilePic,
-                  isGif: false,
-                ),
-                transitionsBuilder: (_, animation, _, child) =>
-                    FadeTransition(opacity: animation, child: child),
+    return ListCard(
+      child: ListTile(
+        onTap: onTap,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        leading: Stack(
+          children: [
+            // Avatar
+            GestureDetector(
+              onTap: user.profilePic.isNotEmpty
+                  ? () => Navigator.of(context).push(
+                      PageRouteBuilder(
+                        opaque: true,
+                        barrierColor: Colors.black,
+                        pageBuilder: (_, _, _) => ImagePreviewDialog(
+                          imageUrl: user.profilePic,
+                          isGif: false,
+                          protected: true,
+                        ),
+                        transitionsBuilder: (_, animation, _, child) =>
+                            FadeTransition(opacity: animation, child: child),
+                      ),
+                    )
+                  : null,
+              child: CircleAvatar(
+                radius: 26,
+                backgroundColor: AppColors.primary.withValues(alpha: 0.15),
+                backgroundImage: user.profilePic.isNotEmpty
+                    ? CachedNetworkImageProvider(user.profilePic)
+                    : null,
+                child: user.profilePic.isEmpty
+                    ? Text(
+                        user.name.isNotEmpty ? user.name[0].toUpperCase() : '?',
+                        style: const TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.bold,
+                          color: AppColors.primary,
+                        ),
+                      )
+                    : null,
               ),
-            )
-                : null,
-            child: CircleAvatar(
-              radius: 26,
-              backgroundColor: AppColors.primary.withValues(alpha: 0.15),
-              backgroundImage: user.profilePic.isNotEmpty
-                  ? CachedNetworkImageProvider(user.profilePic)
-                  : null,
-              child: user.profilePic.isEmpty
-                  ? Text(
-                user.name.isNotEmpty
-                    ? user.name[0].toUpperCase()
-                    : '?',
-                style: const TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                  color: AppColors.primary,
-                ),
-              )
-                  : null,
             ),
+
+            // Online indicator dot
+            if (showOnlineStatus)
+              Positioned(
+                bottom: 0,
+                right: 0,
+                child: Container(
+                  width: 13,
+                  height: 13,
+                  decoration: BoxDecoration(
+                    color: user.online ? AppColors.online : AppColors.offline,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white, width: 2),
+                  ),
+                ),
+              ),
+          ],
+        ),
+
+        title: Text(
+          user.name,
+          style: TextStyle(
+            fontWeight: FontWeight.w600,
+            fontSize: 15,
+            color: AppColors.textPrimary,
           ),
-
-          // Online indicator dot
-          if (showOnlineStatus)
-            Positioned(
-              bottom: 0,
-              right: 0,
-              child: Container(
-                width: 13,
-                height: 13,
-                decoration: BoxDecoration(
-                  color: user.online ? AppColors.online : AppColors.offline,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: Colors.white, width: 2),
-                ),
-              ),
-            ),
-        ],
-      ),
-
-      title: Text(
-        user.name,
-        style: const TextStyle(
-          fontWeight: FontWeight.w600,
-          fontSize: 15,
-          color: AppColors.textPrimary,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
         ),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
 
-      subtitle: Text(
-        user.email,
-        style: const TextStyle(
-          fontSize: 13,
-          color: AppColors.textSecondary,
+        subtitle: Text(
+          user.handle,
+          style: TextStyle(fontSize: 13, color: AppColors.textSecondary),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
         ),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
 
-      trailing: trailing ?? _buildActionButton(),
+        trailing: trailing ?? _buildActionButton(),
+      ),
     );
   }
 
@@ -117,7 +117,7 @@ class UserListTile extends StatelessWidget {
     switch (friendStatus) {
       case FriendStatus.friend:
         return _ActionChip(
-          label: 'Friends',
+          label: 'Friends'.tr,
           icon: Icons.check,
           color: AppColors.online,
           onPressed: onActionPressed,
@@ -125,7 +125,7 @@ class UserListTile extends StatelessWidget {
 
       case FriendStatus.requestSent:
         return _ActionChip(
-          label: 'Requested',
+          label: 'Requested'.tr,
           icon: Icons.schedule,
           color: AppColors.textSecondary,
           onPressed: onActionPressed,
@@ -133,7 +133,7 @@ class UserListTile extends StatelessWidget {
 
       case FriendStatus.requestReceived:
         return _ActionChip(
-          label: 'Accept',
+          label: 'Accept'.tr,
           icon: Icons.person_add,
           color: AppColors.primary,
           onPressed: onActionPressed,
@@ -141,7 +141,7 @@ class UserListTile extends StatelessWidget {
 
       case FriendStatus.none:
         return _ActionChip(
-          label: 'Add',
+          label: 'Add'.tr,
           icon: Icons.person_add_outlined,
           color: AppColors.primary,
           onPressed: onActionPressed,

@@ -13,6 +13,20 @@ class GroupModel {
   final DateTime? lastMessageTime;
   final String lastMessageSenderId;
   final Map<String, int> unreadCount;
+  final int lastMessageClientTs;
+  final Map<String, int> delivered;
+  final Map<String, int> read;
+
+  /// Admin settings.
+  final bool onlyAdminsSend;
+  final bool onlyAdminsEdit;
+  final bool approveMembers;
+
+  /// Invite link code ("" = no link).
+  final String inviteCode;
+
+  /// Pinned message ids (newest first, at most 3).
+  final List<String> pinned;
 
   GroupModel({
     required this.id,
@@ -27,7 +41,20 @@ class GroupModel {
     this.lastMessageTime,
     required this.lastMessageSenderId,
     required this.unreadCount,
+    this.lastMessageClientTs = 0,
+    this.delivered = const {},
+    this.read = const {},
+    this.onlyAdminsSend = false,
+    this.onlyAdminsEdit = false,
+    this.approveMembers = false,
+    this.inviteCode = '',
+    this.pinned = const [],
   });
+
+  bool canSend(String uid) =>
+      isMember(uid) && (!onlyAdminsSend || isAdmin(uid));
+  bool canEditInfo(String uid) =>
+      isMember(uid) && (!onlyAdminsEdit || isAdmin(uid));
 
   bool isAdmin(String uid) => admins.contains(uid);
   bool isMember(String uid) => members.contains(uid);
@@ -50,8 +77,24 @@ class GroupModel {
           ? (map['lastMessageTime'] as Timestamp).toDate()
           : null,
       lastMessageSenderId: map['lastMessageSenderId'] ?? '',
-      unreadCount: Map<String, int>.from(map['unreadCount'] ?? {}),
+      unreadCount: _ints(map['unreadCount']),
+      lastMessageClientTs: (map['lastMessageClientTs'] as num?)?.toInt() ?? 0,
+      delivered: _ints(map['delivered']),
+      read: _ints(map['read']),
+      onlyAdminsSend: map['onlyAdminsSend'] == true,
+      onlyAdminsEdit: map['onlyAdminsEdit'] == true,
+      approveMembers: map['approveMembers'] == true,
+      inviteCode: (map['inviteCode'] ?? '').toString(),
+      pinned: List<String>.from(map['pinned'] ?? const []),
     );
+  }
+
+  static Map<String, int> _ints(Object? raw) {
+    if (raw is! Map) return const {};
+    return {
+      for (final e in raw.entries)
+        if (e.value is num) e.key.toString(): (e.value as num).toInt(),
+    };
   }
 
   Map<String, dynamic> toMap() {

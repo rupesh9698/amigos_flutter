@@ -1,10 +1,15 @@
+import 'package:amigos/l10n/l10n.dart';
+import '../../services/call_log.dart';
 import 'dart:async';
+
 import 'package:flutter/material.dart';
-import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/services.dart';
+
 import '../../config/app_colors.dart';
 import '../../models/call_model.dart';
 import '../../models/user_model.dart';
 import '../../services/call_service.dart';
+import '../../widgets/common/animations.dart';
 import 'active_call_screen.dart';
 
 class OutgoingCallScreen extends StatefulWidget {
@@ -26,209 +31,240 @@ class OutgoingCallScreen extends StatefulWidget {
 }
 
 class _OutgoingCallScreenState extends State<OutgoingCallScreen> {
+  static const Duration _ringFor = Duration(seconds: 60);
+
   final CallService _callService = CallService();
   StreamSubscription? _callSubscription;
+  Timer? _timeout;
   bool _isEnding = false;
+  bool _left = false;
+  String _status = 'Calling'.tr;
+
+  String get _name => widget.call.isGroup
+      ? (widget.groupName ?? 'Group call'.tr)
+      : (widget.receiver?.name ?? '');
 
   @override
   void initState() {
     super.initState();
-    _listenToCallStatus();
-
-    // Wait 2 seconds before starting the 60s timeout
-    // (gives Firestore time to propagate the new document)
-    // Auto-cancel after 60 seconds (missed call)
-    Future.delayed(const Duration(seconds: 2), () {
-      if (!mounted) return;
-      Future.delayed(const Duration(seconds: 60), () {
-        if (mounted && !_isEnding) {
-          _handleEnd();
-        }
-      });
-    });
-  }
-
-  void _listenToCallStatus() {
+    // Token and server connection ready before the other side answers.
+    CallPrep.warmUp(widget.call.roomName);
     _callSubscription = _callService.streamCall(widget.call.id).listen((call) {
-      if (!mounted || call == null) return;
-
-      if (call.status == CallStatus.accepted) {
-        Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(
-            builder: (_) => ActiveCallScreen(
-              call: call,
-              otherUser: widget.receiver,
-              isCaller: true,
-              groupName: widget.groupName,
-              groupImage: widget.groupImage,
+      if (!mounted || _left) return;
+      if (call == null) {
+        _leave();
+        return;
+      }
+      switch (call.status) {
+        case CallStatus.accepted:
+          unawaited(CallLog.answered(call.id));
+          _left = true;
+          _timeout?.cancel();
+          Navigator.pushReplacement(
+            context,
+            MaterialPageRoute(
+              builder: (_) => ActiveCallScreen(
+                call: call,
+                otherUser: widget.receiver,
+                isCaller: true,
+                groupName: widget.groupName,
+                groupImage: widget.groupImage,
+              ),
             ),
-          ),
-        );
-      } else if (call.status == CallStatus.declined) {
-        _showSnack('Call declined');
-        if (mounted) Navigator.pop(context);
-      } else if (call.status == CallStatus.ended) {
-        if (mounted) Navigator.pop(context);
+          );
+        case CallStatus.declined:
+          unawaited(CallLog.declined(call.id));
+          _leave(message: '$_name declined the call');
+        case CallStatus.ended:
+        case CallStatus.missed:
+          _leave();
+        case CallStatus.ringing:
+          if (_status != 'Ringing'.tr) setState(() => _status = 'Ringing'.tr);
       }
     });
+
+    // Nobody picked up.
+    _timeout = Timer(_ringFor, () {
+      if (mounted && !_isEnding) _handleEnd(noAnswer: true);
+    });
   }
 
-  Future<void> _handleEnd() async {
+  void _leave({String? message}) {
+    if (_left || !mounted) return;
+    _left = true;
+    _timeout?.cancel();
+    if (message != null) showAppSnack(context, message);
+    Navigator.of(context).maybePop();
+  }
+
+  Future<void> _handleEnd({bool noAnswer = false}) async {
     if (_isEnding) return;
     _isEnding = true;
-    await _callService.endCall(widget.call.id);
-    if (mounted) Navigator.pop(context);
-  }
-
-  void _showSnack(String message) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message),
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-        margin: const EdgeInsets.all(12),
-      ),
-    );
+    HapticFeedback.mediumImpact();
+    try {
+      await _callService.endCall(widget.call.id);
+    } catch (_) {}
+    _leave(message: noAnswer ? 'No answer'.tr : null);
   }
 
   @override
   void dispose() {
+    _timeout?.cancel();
     _callSubscription?.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFF1A1A2E),
-      body: SafeArea(
-        child: SizedBox(
-          width: double.infinity,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              const SizedBox(height: 60),
+    final isVideo = widget.call.type == CallType.video;
 
-              // Call type label
-              Text(
-                widget.call.type == CallType.video
-                    ? 'Video Call'
-                    : 'Voice Call',
-                style: const TextStyle(color: Colors.white70, fontSize: 16),
-              ),
+    return PopScope(
+      canPop: _left,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _handleEnd();
+      },
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: SystemUiOverlayStyle.light,
+        child: Scaffold(
+          body: Container(
+            width: double.infinity,
+            decoration: const BoxDecoration(gradient: AppColors.callGradient),
+            child: SafeArea(
+              child: Column(
+                children: [
+                  const SizedBox(height: 52),
 
-              const SizedBox(height: 40),
-
-              // Avatar
-              CircleAvatar(
-                radius: 64,
-                backgroundColor: AppColors.primary.withValues(alpha: 0.3),
-                backgroundImage:
-                    (widget.receiver?.profilePic.isNotEmpty ?? false)
-                    ? CachedNetworkImageProvider(widget.receiver!.profilePic)
-                    : (widget.groupImage?.isNotEmpty ?? false)
-                    ? CachedNetworkImageProvider(widget.groupImage!)
-                    : null,
-                child:
-                    (widget.receiver?.profilePic.isEmpty ?? true) &&
-                        (widget.groupImage?.isEmpty ?? true)
-                    ? Text(
-                        widget.call.isGroup
-                            ? (widget.groupName?.isNotEmpty == true
-                                  ? widget.groupName![0].toUpperCase()
-                                  : '?')
-                            : (widget.receiver?.name.isNotEmpty == true
-                                  ? widget.receiver!.name[0].toUpperCase()
-                                  : '?'),
-                        style: const TextStyle(
-                          fontSize: 52,
-                          fontWeight: FontWeight.bold,
-                          color: Colors.white,
+                  FadeSlideIn(
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          isVideo ? Icons.videocam_rounded : Icons.call_rounded,
+                          color: Colors.white60,
+                          size: 18,
                         ),
-                      )
-                    : null,
-              ),
-
-              const SizedBox(height: 24),
-
-              // Name
-              Text(
-                widget.call.isGroup
-                    ? (widget.groupName ?? 'Group Call')
-                    : (widget.receiver?.name ?? ''),
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 28,
-                  fontWeight: FontWeight.bold,
-                ),
-                textAlign: TextAlign.center,
-              ),
-
-              const SizedBox(height: 12),
-
-              // Ringing animation
-              _RingingText(),
-
-              const Spacer(),
-
-              // End call button
-              Padding(
-                padding: const EdgeInsets.only(bottom: 60),
-                child: GestureDetector(
-                  onTap: _handleEnd,
-                  child: Container(
-                    width: 72,
-                    height: 72,
-                    decoration: const BoxDecoration(
-                      color: Colors.red,
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(
-                      Icons.call_end,
-                      color: Colors.white,
-                      size: 32,
+                        const SizedBox(width: 8),
+                        Text(
+                          isVideo ? 'Video call'.tr : 'Voice call'.tr,
+                          style: const TextStyle(
+                            color: Colors.white60,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                ),
+
+                  const SizedBox(height: 36),
+
+                  FadeSlideIn(
+                    index: 1,
+                    child: PulseRings(
+                      size: 250,
+                      child: AppAvatar(
+                        imageUrl: widget.call.isGroup
+                            ? widget.groupImage
+                            : widget.receiver?.profilePic,
+                        name: _name,
+                        radius: 68,
+                        fallbackIcon: widget.call.isGroup
+                            ? Icons.groups_rounded
+                            : null,
+                      ),
+                    ),
+                  ),
+
+                  const SizedBox(height: 22),
+
+                  FadeSlideIn(
+                    index: 2,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 24),
+                      child: Text(
+                        _name,
+                        textAlign: TextAlign.center,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 30,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ),
+
+                  const SizedBox(height: 12),
+
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 200),
+                        child: Text(
+                          _status,
+                          key: ValueKey(_status),
+                          style: const TextStyle(
+                            color: Colors.white60,
+                            fontSize: 17,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      const TypingDots(color: Colors.white60, size: 5),
+                    ],
+                  ),
+
+                  const Spacer(),
+
+                  FadeSlideIn(
+                    index: 3,
+                    from: const Offset(0, 0.4),
+                    child: Column(
+                      children: [
+                        PressableScale(
+                          onTap: _handleEnd,
+                          pressedScale: 0.9,
+                          child: Container(
+                            width: 76,
+                            height: 76,
+                            decoration: BoxDecoration(
+                              color: AppColors.callDecline,
+                              shape: BoxShape.circle,
+                              boxShadow: [
+                                BoxShadow(
+                                  color: AppColors.callDecline.withValues(
+                                    alpha: 0.4,
+                                  ),
+                                  blurRadius: 18,
+                                  offset: const Offset(0, 6),
+                                ),
+                              ],
+                            ),
+                            child: const Icon(
+                              Icons.call_end_rounded,
+                              color: Colors.white,
+                              size: 34,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          'Cancel'.tr,
+                          style: TextStyle(color: Colors.white60, fontSize: 14),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  const SizedBox(height: 52),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),
-    );
-  }
-}
-
-class _RingingText extends StatefulWidget {
-  @override
-  State<_RingingText> createState() => _RingingTextState();
-}
-
-class _RingingTextState extends State<_RingingText> {
-  int _dots = 1;
-  Timer? _timer;
-
-  @override
-  void initState() {
-    super.initState();
-    _timer = Timer.periodic(const Duration(milliseconds: 600), (_) {
-      if (mounted) setState(() => _dots = (_dots % 3) + 1);
-    });
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Text(
-      'Ringing${'.' * _dots}',
-      style: const TextStyle(color: Colors.white60, fontSize: 18),
     );
   }
 }

@@ -1,16 +1,22 @@
+import '../../../widgets/post/highlights_row.dart';
+import '../../../screens/post/story_viewer_screen.dart';
+import '../../../services/story_service.dart';
+import 'package:amigos/l10n/l10n.dart';
+import '../../../widgets/common/animations.dart';
+import '../../friend/friends_list_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:provider/provider.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import '../../../config/app_colors.dart';
 import '../../../config/app_routes.dart';
 import '../../../models/post_model.dart';
 import '../../../models/user_model.dart';
-import '../../../providers/auth_provider.dart' as ap;
 import '../../../services/firestore_service.dart';
 import '../../../widgets/chat/image_preview_dialog.dart';
-import '../../../widgets/post/post_card.dart';
+import '../../../widgets/post/story_card.dart';
 import '../../profile/edit_profile_screen.dart';
+
+final GlobalKey _postsKey = GlobalKey();
 
 class ProfileFragment extends StatelessWidget {
   const ProfileFragment({super.key});
@@ -31,17 +37,12 @@ class ProfileFragment extends StatelessWidget {
 
         return Scaffold(
           backgroundColor: AppColors.background,
-          floatingActionButton: FloatingActionButton(
-            onPressed: () => Navigator.pushNamed(context, AppRoutes.addPost),
-            backgroundColor: AppColors.primary,
-            child: const Icon(Icons.add, color: Colors.white),
-          ),
           body: StreamBuilder<int>(
             stream: firestoreService.streamFriendsCount(uid),
             builder: (context, friendsSnap) {
               final friendsCount = friendsSnap.data ?? 0;
               return StreamBuilder<List<PostModel>>(
-                stream: firestoreService.streamUserPosts(uid),
+                stream: StoryService.instance.ofUser(uid),
                 builder: (context, postsSnap) {
                   final posts = postsSnap.data ?? [];
 
@@ -57,16 +58,31 @@ class ProfileFragment extends StatelessWidget {
                             user: user,
                             postCount: posts.length,
                             friendsCount: friendsCount,
+                            onPostsTap: () {
+                              final target = _postsKey.currentContext;
+                              if (target != null) {
+                                Scrollable.ensureVisible(
+                                  target,
+                                  duration: const Duration(milliseconds: 450),
+                                  curve: Curves.easeOutCubic,
+                                );
+                              }
+                            },
                           ),
                         ),
 
+                        // Scroll target for the "Posts" counter.
+                        SliverToBoxAdapter(child: SizedBox(key: _postsKey)),
+
+                        SliverToBoxAdapter(child: HighlightsRow(uid: uid)),
+
                         // ── Posts label ──────────────────────────────────────
                         if (posts.isNotEmpty)
-                          const SliverToBoxAdapter(
+                          SliverToBoxAdapter(
                             child: Padding(
                               padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
                               child: Text(
-                                'Posts',
+                                'Stories'.tr,
                                 style: TextStyle(
                                   fontSize: 16,
                                   fontWeight: FontWeight.w700,
@@ -91,8 +107,8 @@ class ProfileFragment extends StatelessWidget {
                                   ),
                                 ),
                                 const SizedBox(height: 12),
-                                const Text(
-                                  'No posts yet',
+                                Text(
+                                  'No stories yet'.tr,
                                   style: TextStyle(
                                     fontSize: 16,
                                     color: AppColors.textSecondary,
@@ -105,7 +121,7 @@ class ProfileFragment extends StatelessWidget {
                                     AppRoutes.addPost,
                                   ),
                                   icon: const Icon(Icons.add),
-                                  label: const Text('Create Post'),
+                                  label: Text('Create story'.tr),
                                   style: ElevatedButton.styleFrom(
                                     minimumSize: const Size(160, 44),
                                   ),
@@ -120,33 +136,23 @@ class ProfileFragment extends StatelessWidget {
                               index,
                             ) {
                               final post = posts[index];
-                              return PostCard(
+                              return StoryCard(
+                                key: ValueKey(post.id),
                                 post: post,
                                 author: user,
                                 currentUid: uid,
-                                onLikeTap: () => firestoreService.toggleLike(
-                                  postId: post.id,
-                                  userId: uid,
-                                  isLiked: post.isLikedBy(uid),
-                                ),
-                                onCommentTap: () => Navigator.pushNamed(
-                                  context,
-                                  AppRoutes.postDetails,
-                                  arguments: post.id,
-                                ),
-                                onLikeCountTap: () => Navigator.pushNamed(
-                                  context,
-                                  AppRoutes.postLikedBy,
-                                  arguments: post.id,
-                                ),
-                                onDeleteTap: () => _deletePost(
-                                  context,
-                                  firestoreService,
-                                  post,
-                                ),
+                                onOpen: () => StoryViewerScreen.open(context, [
+                                  StoryGroup(uid, posts.reversed.toList()),
+                                ], story: posts.length - 1 - index),
                               );
                             }, childCount: posts.length),
                           ),
+                        // Room to scroll the last story clear of the bar.
+                        SliverToBoxAdapter(
+                          child: SizedBox(
+                            height: MediaQuery.paddingOf(context).bottom + 80,
+                          ),
+                        ),
                       ],
                     ),
                   );
@@ -158,39 +164,6 @@ class ProfileFragment extends StatelessWidget {
       },
     );
   }
-
-  Future<void> _deletePost(
-    BuildContext context,
-    FirestoreService firestoreService,
-    PostModel post,
-  ) async {
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Delete Post'),
-        content: const Text(
-          'This post will be permanently deleted. Are you sure?',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
-              'Delete',
-              style: TextStyle(color: AppColors.error),
-            ),
-          ),
-        ],
-      ),
-    );
-
-    if (confirm == true) {
-      await firestoreService.deletePost(post.id);
-    }
-  }
 }
 
 // ── Profile Header Widget ─────────────────────────────────────────────────────
@@ -199,16 +172,20 @@ class _ProfileHeader extends StatelessWidget {
   final int postCount;
   final int friendsCount;
 
+  /// Tapping the story counter scrolls down to the stories.
+  final VoidCallback onPostsTap;
+
   const _ProfileHeader({
     required this.user,
     required this.postCount,
     required this.friendsCount,
+    required this.onPostsTap,
   });
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      color: Colors.white,
+      color: AppColors.surface,
       padding: const EdgeInsets.all(20),
       child: Column(
         children: [
@@ -216,17 +193,18 @@ class _ProfileHeader extends StatelessWidget {
           GestureDetector(
             onTap: user.profilePic.isNotEmpty
                 ? () => Navigator.of(context).push(
-              PageRouteBuilder(
-                opaque: true,
-                barrierColor: Colors.black,
-                pageBuilder: (_, _, _) => ImagePreviewDialog(
-                  imageUrl: user.profilePic,
-                  isGif: false,
-                ),
-                transitionsBuilder: (_, animation, _, child) =>
-                    FadeTransition(opacity: animation, child: child),
-              ),
-            )
+                    PageRouteBuilder(
+                      opaque: true,
+                      barrierColor: Colors.black,
+                      pageBuilder: (_, _, _) => ImagePreviewDialog(
+                        imageUrl: user.profilePic,
+                        isGif: false,
+                        protected: true,
+                      ),
+                      transitionsBuilder: (_, animation, _, child) =>
+                          FadeTransition(opacity: animation, child: child),
+                    ),
+                  )
                 : null,
             child: CircleAvatar(
               radius: 48,
@@ -236,61 +214,56 @@ class _ProfileHeader extends StatelessWidget {
                   : null,
               child: user.profilePic.isEmpty
                   ? Text(
-                user.name.isNotEmpty ? user.name[0].toUpperCase() : '?',
-                style: const TextStyle(
-                  fontSize: 36,
-                  fontWeight: FontWeight.bold,
-                  color: AppColors.primary,
-                ),
-              )
+                      user.name.isNotEmpty ? user.name[0].toUpperCase() : '?',
+                      style: const TextStyle(
+                        fontSize: 36,
+                        fontWeight: FontWeight.bold,
+                        color: AppColors.primary,
+                      ),
+                    )
                   : null,
             ),
           ),
 
           const SizedBox(height: 12),
 
-          // ── Name ─────────────────────────────────────────────────────────
+          // ── Name and @username (the phone number is never shown) ─────────
           Text(
             user.name,
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 20,
               fontWeight: FontWeight.bold,
               color: AppColors.textPrimary,
             ),
           ),
-
-          const SizedBox(height: 4),
-
-          // ── Email ─────────────────────────────────────────────────────────
-          Text(
-            user.email,
-            style: const TextStyle(
-              fontSize: 14,
-              color: AppColors.textSecondary,
-            ),
-          ),
-
-          // ── Phone ─────────────────────────────────────────────────────────
-          if (user.phone.isNotEmpty) ...[
-            const SizedBox(height: 2),
+          if (user.handle.isNotEmpty) ...[
+            const SizedBox(height: 4),
             Text(
-              user.phone,
-              style: const TextStyle(
-                fontSize: 14,
-                color: AppColors.textSecondary,
-              ),
+              user.handle,
+              style: TextStyle(fontSize: 14, color: AppColors.textSecondary),
             ),
           ],
 
           const SizedBox(height: 12),
 
-          // ── Post Count ───────────────────────────────────────────────────
+          // ── Counters ─────────────────────────────────────────────────────
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              _buildStatBadge(postCount, 'Posts'),
+              PressableScale(
+                onTap: onPostsTap,
+                child: _buildStatBadge(postCount, 'Stories'.tr),
+              ),
               const SizedBox(width: 16),
-              _buildStatBadge(friendsCount, 'Friends'),
+              PressableScale(
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => FriendsListScreen(userId: user.uid),
+                  ),
+                ),
+                child: _buildStatBadge(friendsCount, 'Friends'.tr),
+              ),
             ],
           ),
 
@@ -299,7 +272,6 @@ class _ProfileHeader extends StatelessWidget {
           // ── Action Buttons ────────────────────────────────────────────────
           Row(
             children: [
-              // Edit Profile
               Expanded(
                 child: OutlinedButton.icon(
                   onPressed: () => Navigator.push(
@@ -309,30 +281,32 @@ class _ProfileHeader extends StatelessWidget {
                     ),
                   ),
                   icon: const Icon(Icons.edit_outlined, size: 18),
-                  label: const Text('Edit Profile'),
+                  label: Text('Edit Profile'.tr),
                   style: OutlinedButton.styleFrom(
                     foregroundColor: AppColors.primary,
                     side: const BorderSide(color: AppColors.primary),
+                    minimumSize: const Size(0, 48),
                     shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
+                      borderRadius: BorderRadius.circular(12),
                     ),
                   ),
                 ),
               ),
-
               const SizedBox(width: 10),
-
-              // Log Out
+              // Log out lives in Settings; the profile's main action is
+              // sharing a story.
               Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: () => _handleLogout(context),
-                  icon: const Icon(Icons.logout, size: 18),
-                  label: const Text('Log Out'),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: AppColors.error,
-                    side: const BorderSide(color: AppColors.error),
+                child: FilledButton.icon(
+                  onPressed: () =>
+                      Navigator.pushNamed(context, AppRoutes.addPost),
+                  icon: const Icon(Icons.add_a_photo_outlined, size: 18),
+                  label: Text('Create story'.tr),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: AppColors.primary,
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size(0, 48),
                     shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
+                      borderRadius: BorderRadius.circular(12),
                     ),
                   ),
                 ),
@@ -363,43 +337,10 @@ class _ProfileHeader extends StatelessWidget {
           ),
           Text(
             label,
-            style: const TextStyle(
-              fontSize: 12,
-              color: AppColors.textSecondary,
-            ),
+            style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
           ),
         ],
       ),
     );
-  }
-
-  Future<void> _handleLogout(BuildContext context) async {
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Log Out'),
-        content: const Text('Are you sure you want to log out?'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text(
-              'Log Out',
-              style: TextStyle(color: AppColors.error),
-            ),
-          ),
-        ],
-      ),
-    );
-
-    if (confirm == true && context.mounted) {
-      await context.read<ap.AuthProvider>().logout();
-      if (context.mounted) {
-        Navigator.pushReplacementNamed(context, AppRoutes.login);
-      }
-    }
   }
 }

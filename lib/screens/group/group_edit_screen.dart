@@ -1,3 +1,4 @@
+import 'package:amigos/l10n/l10n.dart';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
@@ -60,10 +61,9 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
         aspectRatio: const CropAspectRatio(ratioX: 1, ratioY: 1),
         uiSettings: [
           AndroidUiSettings(
-            toolbarTitle: 'Crop Group Photo',
+            toolbarTitle: 'Crop Group Photo'.tr,
             toolbarColor: AppColors.primary,
             toolbarWidgetColor: Colors.white,
-            statusBarColor: AppColors.primaryDark,
             activeControlsWidgetColor: AppColors.primary,
             cropStyle: CropStyle.circle,
             lockAspectRatio: true,
@@ -75,7 +75,7 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
         setState(() => _newImage = File(cropped.path));
       }
     } catch (e) {
-      _showSnack('Failed to pick image.');
+      _showSnack('Failed to pick image.'.tr);
     }
   }
 
@@ -100,8 +100,8 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
                 ),
               ),
               const SizedBox(height: 16),
-              const Text(
-                'Change Group Photo',
+              Text(
+                'Change Group Photo'.tr,
                 style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
               ),
               const SizedBox(height: 8),
@@ -110,7 +110,7 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
                   backgroundColor: AppColors.primary,
                   child: Icon(Icons.camera_alt, color: Colors.white),
                 ),
-                title: const Text('Take a Photo'),
+                title: Text('Take a Photo'.tr),
                 onTap: () {
                   Navigator.pop(context);
                   _pickImage(ImageSource.camera);
@@ -121,7 +121,7 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
                   backgroundColor: AppColors.secondary,
                   child: Icon(Icons.photo_library, color: Colors.white),
                 ),
-                title: const Text('Choose from Gallery'),
+                title: Text('Choose from Gallery'.tr),
                 onTap: () {
                   Navigator.pop(context);
                   _pickImage(ImageSource.gallery);
@@ -136,7 +136,7 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
 
   Future<void> _handleSave() async {
     if (_nameController.text.trim().isEmpty) {
-      _showSnack('Group name cannot be empty.');
+      _showSnack('Group name cannot be empty.'.tr);
       return;
     }
 
@@ -164,10 +164,10 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
       );
 
       if (!mounted) return;
-      _showSnack('Group updated successfully!');
+      _showSnack('Group updated successfully!'.tr);
       Navigator.pop(context);
     } catch (e) {
-      _showSnack('Failed to update group. Please try again.');
+      _showSnack('Failed to update group. Please try again.'.tr);
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
@@ -191,8 +191,8 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
 
     if (groupId == null) {
       return Scaffold(
-        appBar: AppBar(title: const Text('Edit Group')),
-        body: const Center(child: Text('Group not found.')),
+        appBar: AppBar(title: Text('Edit Group'.tr)),
+        body: Center(child: Text('Group not found.'.tr)),
       );
     }
 
@@ -201,7 +201,7 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
       builder: (context, snap) {
         if (snap.data == null) {
           return Scaffold(
-            appBar: AppBar(title: const Text('Edit Group')),
+            appBar: AppBar(title: Text('Edit Group'.tr)),
             body: const Center(child: CircularProgressIndicator()),
           );
         }
@@ -210,7 +210,7 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
 
         return Scaffold(
           backgroundColor: AppColors.background,
-          appBar: AppBar(title: const Text('Edit Group')),
+          appBar: AppBar(title: Text('Edit Group'.tr)),
           body: SingleChildScrollView(
             padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
             child: Column(
@@ -263,9 +263,9 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
                 ),
 
                 const SizedBox(height: 8),
-                const Center(
+                Center(
                   child: Text(
-                    'Tap to change photo',
+                    'Tap to change photo'.tr,
                     style: TextStyle(
                       fontSize: 12,
                       color: AppColors.textSecondary,
@@ -277,13 +277,13 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
 
                 // ── Name ──────────────────────────────────────────────
                 CustomTextField(
-                  label: 'Group Name',
-                  hint: 'Enter group name',
+                  label: 'Group Name'.tr,
+                  hint: 'Enter group name'.tr,
                   controller: _nameController,
                   prefixIcon: Icons.group_outlined,
                   validator: (value) {
                     if (value == null || value.trim().isEmpty) {
-                      return 'Group name cannot be empty';
+                      return 'Group name cannot be empty'.tr;
                     }
                     return null;
                   },
@@ -293,8 +293,8 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
 
                 // ── Description ───────────────────────────────────────
                 CustomTextField(
-                  label: 'Description (optional)',
-                  hint: 'What is this group about?',
+                  label: 'Description (optional)'.tr,
+                  hint: 'What is this group about?'.tr,
                   controller: _descController,
                   prefixIcon: Icons.description_outlined,
                   maxLines: 2,
@@ -303,7 +303,7 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
                 const SizedBox(height: 32),
 
                 CustomButton(
-                  text: 'Save Changes',
+                  text: 'Save Changes'.tr,
                   isLoading: _isLoading,
                   onPressed: _handleSave,
                 ),

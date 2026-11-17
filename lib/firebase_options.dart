@@ -54,7 +54,8 @@ class DefaultFirebaseOptions {
     appId: '1:370354212447:android:05bf804230048cf35915ea',
     messagingSenderId: '370354212447',
     projectId: 'amigos-2378',
-    databaseURL: 'https://amigos-2378-default-rtdb.asia-southeast1.firebasedatabase.app',
+    databaseURL:
+        'https://amigos-2378-default-rtdb.asia-southeast1.firebasedatabase.app',
     storageBucket: 'amigos-2378.appspot.com',
   );
   static const FirebaseOptions ios = FirebaseOptions(
@@ -62,9 +63,11 @@ class DefaultFirebaseOptions {
     appId: '1:370354212447:ios:0a912c18a37017425915ea',
     messagingSenderId: '370354212447',
     projectId: 'amigos-2378',
-    databaseURL: 'https://amigos-2378-default-rtdb.asia-southeast1.firebasedatabase.app',
+    databaseURL:
+        'https://amigos-2378-default-rtdb.asia-southeast1.firebasedatabase.app',
     storageBucket: 'amigos-2378.appspot.com',
-    androidClientId: '370354212447-olig4jb0dalussc8h72ckotnkv1lrbrh.apps.googleusercontent.com',
+    androidClientId:
+        '370354212447-olig4jb0dalussc8h72ckotnkv1lrbrh.apps.googleusercontent.com',
     iosBundleId: 'com.chat.amigos',
   );
 }

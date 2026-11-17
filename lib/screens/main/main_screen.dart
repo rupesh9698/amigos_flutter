@@ -1,16 +1,51 @@
-import 'package:flutter/material.dart';
+import '../../services/home_widgets.dart';
+import '../../services/accounts_service.dart';
+import '../../services/two_pane.dart';
+import '../../widgets/common/network_banner.dart';
+import '../friend/nearby_screen.dart';
+import '../shared/scan_qr_screen.dart';
+import '../../widgets/common/qr_sheet.dart';
+import '../../services/call_links.dart';
+import '../../services/deep_links.dart';
+import '../../widgets/chat/mini_voice_player.dart';
+import '../../services/live_location_service.dart';
+import 'package:provider/provider.dart';
+import '../../providers/auth_provider.dart' as ap;
+import '../../services/session_service.dart';
+import '../../widgets/common/restore_progress.dart';
+import 'package:amigos/l10n/l10n.dart';
+import '../../services/call_log.dart';
+import 'fragments/calls_fragment.dart';
+import '../../services/relationships.dart';
+import '../../services/app_settings.dart';
+import 'dart:async';
+
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
 import '../../config/app_colors.dart';
 import '../../config/app_routes.dart';
+import '../../models/call_model.dart';
+import '../../models/chat_model.dart';
+import '../../models/group_model.dart';
+import '../../models/user_model.dart';
+import '../../services/backup_service.dart';
+import '../../services/call_service.dart';
+import '../../services/chat_repository.dart';
 import '../../services/firestore_service.dart';
+import '../../services/local_db.dart';
+import '../../services/notification_service.dart';
+import '../../services/update_service.dart';
+import '../../services/user_cache.dart';
+import '../../services/username_service.dart';
+import '../../widgets/common/animations.dart';
+import '../../widgets/common/curved_nav_bar.dart';
+import '../call/incoming_call_screen.dart';
 import 'fragments/chat_fragment.dart';
-import 'fragments/group_chat_fragment.dart';
 import 'fragments/home_fragment.dart';
 import 'fragments/profile_fragment.dart';
 import 'fragments/users_fragment.dart';
-import 'dart:async';
-import '../call/incoming_call_screen.dart';
-import '../../services/call_service.dart';
 
 class MainScreen extends StatefulWidget {
   const MainScreen({super.key});
@@ -19,262 +54,854 @@ class MainScreen extends StatefulWidget {
   State<MainScreen> createState() => _MainScreenState();
 }
 
-class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
-  int _currentIndex = 2;
+class _MainScreenState extends State<MainScreen>
+    with WidgetsBindingObserver, TickerProviderStateMixin {
+  // Tab order: People, Profile, Chats (with groups), Home, Calls.
+  static const int _peopleTab = 0;
+  static const int _profileTab = 1;
+  static const int _chatsTab = 2;
+  static const int _homeTab = 3;
+  static const int _callsTab = 4;
+  static const int _tabCount = 5;
+
+  String _title(int tab) => switch (tab) {
+    _peopleTab => 'People'.tr,
+    _profileTab => 'Profile'.tr,
+    _chatsTab => 'Chats'.tr,
+    _callsTab => 'Calls'.tr,
+    _ => 'Story'.tr,
+  };
+
   final FirestoreService _firestoreService = FirestoreService();
-  late final List<Widget> _fragments;
+  final GlobalKey<ChatFragmentState> _chatFragmentKey =
+      GlobalKey<ChatFragmentState>();
+
+  final GlobalKey<CallsFragmentState> _callsKey =
+      GlobalKey<CallsFragmentState>();
+
+  int _currentIndex = _chatsTab;
+
+  /// Pages are swiped between; each is built the first time it is reached
+  /// and then kept alive, so launch only pays for the tab on screen.
+  final PageController _pages = PageController(initialPage: _chatsTab);
+
+  /// Where the bottom bar's hump sits (a fractional tab index).
+  final ValueNotifier<double> _navPosition = ValueNotifier(
+    _chatsTab.toDouble(),
+  );
+
+  /// Drives the hump when a far-away tab is tapped (the pages jump, the hump
+  /// still glides).
+  late final AnimationController _navGlide = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 320),
+  );
+  bool _jumping = false;
+
+  late final AnimationController _tabFade = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 220),
+    value: 1,
+  );
+
   StreamSubscription? _incomingCallSub;
+  StreamSubscription<List<ChatModel>>? _chatsSub;
+  StreamSubscription<List<GroupModel>>? _groupsSub;
+  StreamSubscription<List<String>>? _friendsSub;
+  StreamSubscription<dynamic>? _sessionSub;
+
+  /// Re-announces "online" while the app is open; when it stops (app
+  /// closed or killed) other people see this account go offline.
+  Timer? _heartbeat;
   String? _currentIncomingCallId;
+
+  final ValueNotifier<int> _chatUnread = ValueNotifier(0);
+  final ValueNotifier<int> _groupUnread = ValueNotifier(0);
+
+  /// Chats and groups together: the badge on the Chats tab.
+  final ValueNotifier<int> _totalUnread = ValueNotifier(0);
 
   // ── Chat selection state (lifted from ChatFragment) ──────────────────────
   final Set<String> _selectedChatIds = {};
   bool get _isChatSelecting => _selectedChatIds.isNotEmpty;
 
+  String get _uid => FirebaseAuth.instance.currentUser?.uid ?? '';
+
   void _onChatSelectionChanged(Set<String> selected) {
     setState(() {
-      _selectedChatIds.clear();
-      _selectedChatIds.addAll(selected);
+      _selectedChatIds
+        ..clear()
+        ..addAll(selected);
     });
   }
 
-  void _clearChatSelection() {
-    // Calls fragment's clearSelection which fires onSelectionChanged callback
-    // which then clears _selectedChatIds in MainScreen via setState
-    _chatFragmentKey.currentState?.clearSelection();
-  }
-
-  final List<String> _titles = const [
-    'Chats',
-    'Groups',
-    'Home',
-    'Profile',
-    'Users',
-  ];
+  void _clearChatSelection() => _chatFragmentKey.currentState?.clearSelection();
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _setOnline(true);
-    _fragments = [
-      ChatFragment(
-        key: _chatFragmentKey,
-        onSelectionChanged: _onChatSelectionChanged,
-      ),
-      const GroupChatFragment(),
-      const HomeFragment(),
-      const ProfileFragment(),
-      const UsersFragment(),
-    ];
-
+    _pages.addListener(() {
+      // While swiping, the hump follows the finger.
+      if (!_jumping && _pages.hasClients) {
+        _navPosition.value = _pages.page ?? _currentIndex.toDouble();
+      }
+    });
+    Relationships.myUid = _uid;
+    // Friend list in memory → privacy filtering of profiles (photo "only
+    // friends"). Profiles cached before it arrived are re-read.
+    _friendsSub = _firestoreService.streamFriendIds(_uid).listen((ids) {
+      final next = ids.toSet();
+      if (next.length != Relationships.friends.length ||
+          !next.containsAll(Relationships.friends)) {
+        Relationships.friends = next;
+        UserCache.instance.clear();
+        if (mounted) setState(() {});
+      }
+    }, onError: (_) {});
+    AppSettings.instance.bindUser(_uid).then((_) {
+      AppSettings.instance.syncFromProfile();
+      _setOnline(true);
+    });
     _listenForIncomingCalls();
+    _startMessaging();
+    _startHeartbeat();
+    unawaited(LiveLocationService.instance.resume());
+    _sessionSub = SessionService.watch(_uid, _onSignedInElsewhere);
+    unawaited(_rememberAccount());
+
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      // Invite / call / profile links that opened (or reach) the app.
+      CallLinks.register();
+      DeepLinks.onProfileLink = _openProfileLink;
+      unawaited(DeepLinks.start());
+      await NotificationService.instance.requestPermission();
+      NotificationService.instance.handlePendingNavigation();
+      if (mounted) unawaited(UpdateService.check(context));
+      unawaited(BackupService.instance.autoBackupIfDue());
+    });
+  }
+
+  // ── Messaging: unread badges + keeping the on-device store in sync ────────
+  Future<void> _startMessaging() async {
+    final uid = _uid;
+    if (uid.isEmpty) return;
+
+    final chats = _firestoreService
+        .streamUserChats(uid)
+        .asBroadcastStream(onCancel: (sub) => sub.cancel());
+    final groups = _firestoreService
+        .streamUserGroups(uid)
+        .asBroadcastStream(onCancel: (sub) => sub.cancel());
+
+    var chatsWithUnread = 0;
+    var groupsWithUnread = 0;
+    void toWidget() => HomeWidgets.update(
+      unread: _totalUnread.value,
+      chats: chatsWithUnread + groupsWithUnread,
+    );
+    _chatsSub = chats.listen((list) {
+      _chatUnread.value = list.fold(0, (sum, c) => sum + c.getUnreadCount(uid));
+      chatsWithUnread = list.where((c) => c.getUnreadCount(uid) > 0).length;
+      _totalUnread.value = _chatUnread.value + _groupUnread.value;
+      toWidget();
+    }, onError: (_) {});
+    _groupsSub = groups.listen((list) {
+      _groupUnread.value = list.fold(
+        0,
+        (sum, g) => sum + g.getUnreadCount(uid),
+      );
+      groupsWithUnread = list.where((g) => g.getUnreadCount(uid) > 0).length;
+      _totalUnread.value = _chatUnread.value + _groupUnread.value;
+      toWidget();
+    }, onError: (_) {});
+
+    var emptyDevice = false;
+    try {
+      await ChatRepository.instance.ensureReady();
+      emptyDevice = await LocalDb.instance.messageCount() == 0;
+    } catch (_) {}
+
+    ChatRepository.instance.startAutoSync(
+      chats: chats.map(
+        (list) =>
+            list.map((c) => (id: c.id, lastMessageTime: c.lastMessageTime)),
+      ),
+      groups: groups.map(
+        (list) =>
+            list.map((g) => (id: g.id, lastMessageTime: g.lastMessageTime)),
+      ),
+    );
+
+    if (emptyDevice) unawaited(_offerRestore(uid));
+  }
+
+  /// Fresh install / new phone: point the user at their Google Drive backup.
+  /// (We cannot look for one ourselves — it is in their Google account, and
+  /// connecting it has to be their choice.)
+  Future<void> _offerRestore(String uid) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool('restore_offered_$uid') == true) return;
+      await prefs.setBool('restore_offered_$uid', true);
+      if (!mounted) return;
+
+      final open = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('Restore your chats?'.tr),
+          content: const Text(
+            'Chats are stored on your phone. If you backed them up to Google '
+            'Drive before, you can bring them back now.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text('Not now'.tr),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text('Restore'.tr),
+            ),
+          ],
+        ),
+      );
+      if (open == true && mounted) {
+        Navigator.pushNamed(context, AppRoutes.chatBackup);
+      }
+    } catch (_) {}
+  }
+
+  void _startHeartbeat() {
+    _heartbeat?.cancel();
+    _heartbeat = Timer.periodic(const Duration(seconds: 70), (_) {
+      _firestoreService.setOnlineStatus(_uid, true);
+    });
+  }
+
+  /// Keeps this account in "Accounts on this phone" (login screen), with
+  /// its current name and photo.
+  Future<void> _rememberAccount() async {
+    try {
+      // Listed at once from the phone's copy; refreshed from the server.
+      final local = UserCache.instance.peek(_uid);
+      await AccountsService.instance.rememberLocal(
+        name: local?.name ?? '',
+        username: local?.username ?? '',
+        photo: local?.profilePic ?? '',
+      );
+      final me = await _firestoreService.getUser(_uid);
+      if (me == null || me.username.isEmpty) return;
+      await AccountsService.instance.remember(
+        name: me.name,
+        username: me.username,
+        photo: me.profilePic,
+      );
+    } catch (_) {}
+  }
+
+  /// Another phone signed in to this account: this one is logged out.
+  Future<void> _onSignedInElsewhere() async {
+    if (!mounted) return;
+    final auth = context.read<ap.AuthProvider>();
+    final navigator = Navigator.of(context);
+    _heartbeat?.cancel();
+    await auth.logout(replaced: true);
+    navigator.pushNamedAndRemoveUntil(AppRoutes.login, (route) => false);
+    final ctx = NotificationService.navigatorKey.currentContext;
+    if (ctx == null || !ctx.mounted) return;
+    unawaited(
+      showDialog<void>(
+        context: ctx,
+        builder: (dialog) => AlertDialog(
+          title: Text('Logged out'.tr),
+          content: Text(
+            'Your account was used to log in on another phone. Amigos works '
+                    'on one phone at a time.'
+                .tr,
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: Text('OK'.tr),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
+    final uid = _uid;
+    if (uid.isEmpty) return;
     if (state == AppLifecycleState.resumed) {
+      // Signed in on another phone while this one was in the background?
+      unawaited(SessionService.checkNow());
       _firestoreService.setOnlineStatus(uid, true);
+      _startHeartbeat();
+      unawaited(ChatRepository.instance.reconcilePending().catchError((_) {}));
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
+      _heartbeat?.cancel();
       _firestoreService.setOnlineStatus(uid, false);
     }
   }
 
+  // ── Calls ──────────────────────────────────────────────────────────────────
+
   void _listenForIncomingCalls() {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
+    if (_uid.isEmpty) return;
 
-    _incomingCallSub = CallService().streamIncomingCall().listen(
-      (call) async {
-        debugPrint(
-          '=== INCOMING CALL STREAM FIRED: ${call?.id} status: ${call?.status}',
-        );
-        if (call == null || !mounted) return;
+    _incomingCallSub = CallService().streamIncomingCall().listen((call) async {
+      if (call == null || !mounted) return;
+      if (_currentIncomingCallId == call.id) return;
+      if (!call.isGroup &&
+          AppSettings.instance.blocked.contains(call.callerId)) {
+        return;
+      }
 
-        // Prevent showing same call twice
-        if (_currentIncomingCallId == call.id) return;
-        _currentIncomingCallId = call.id;
+      // Ignore stale "ringing" documents left behind by a crashed caller.
+      if (DateTime.now().difference(call.createdAt) >
+          const Duration(seconds: 75)) {
+        return;
+      }
+      _currentIncomingCallId = call.id;
+      unawaited(CallLog.incoming(call));
 
-        final caller = await FirestoreService().getUser(call.callerId);
-        if (caller == null || !mounted) return;
+      final caller = await UserCache.instance.get(call.callerId);
+      if (caller == null || !mounted) {
+        _currentIncomingCallId = null;
+        return;
+      }
 
-        String? groupName;
-        String? groupImage;
+      String? groupName;
+      String? groupImage;
+      if (call.isGroup && call.groupId != null) {
+        final group = await _firestoreService.getGroup(call.groupId!);
+        groupName = group?.name;
+        groupImage = group?.image;
+      }
+      if (!mounted) return;
 
-        if (call.isGroup && call.groupId != null) {
-          final group = await FirestoreService().getGroup(call.groupId!);
-          groupName = group?.name;
-          groupImage = group?.image;
-        }
+      await _presentIncoming(call, caller, groupName, groupImage);
+    }, onError: (e) => debugPrint('incoming call stream error: $e'));
+  }
 
-        if (!mounted) return;
-
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (_) => IncomingCallScreen(
-              call: call,
-              caller: caller,
-              groupName: groupName,
-              groupImage: groupImage,
-            ),
-            fullscreenDialog: true,
+  Future<void> _presentIncoming(
+    CallModel call,
+    UserModel caller,
+    String? groupName,
+    String? groupImage,
+  ) async {
+    await Navigator.push(
+      context,
+      PageRouteBuilder(
+        fullscreenDialog: true,
+        transitionDuration: const Duration(milliseconds: 320),
+        pageBuilder: (_, _, _) => IncomingCallScreen(
+          call: call,
+          caller: caller,
+          groupName: groupName,
+          groupImage: groupImage,
+        ),
+        transitionsBuilder: (_, animation, _, child) => FadeTransition(
+          opacity: animation,
+          child: SlideTransition(
+            position:
+                Tween<Offset>(
+                  begin: const Offset(0, 0.06),
+                  end: Offset.zero,
+                ).animate(
+                  CurvedAnimation(
+                    parent: animation,
+                    curve: Curves.easeOutCubic,
+                  ),
+                ),
+            child: child,
           ),
-        ).then((_) {
-          // Reset when incoming call screen is dismissed
-          _currentIncomingCallId = null;
-        });
-      },
-      onError: (e) {
-        debugPrint('=== INCOMING CALL STREAM ERROR: $e');
-      },
+        ),
+      ),
     );
+    _currentIncomingCallId = null;
   }
 
   Future<void> _setOnline(bool isOnline) async {
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid != null) {
-      await _firestoreService.setOnlineStatus(uid, isOnline);
-    }
+    final uid = _uid;
+    if (uid.isNotEmpty) await _firestoreService.setOnlineStatus(uid, isOnline);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    ChatRepository.instance.stopAutoSync();
     _incomingCallSub?.cancel();
+    _chatsSub?.cancel();
+    _groupsSub?.cancel();
+    _friendsSub?.cancel();
+    _sessionSub?.cancel();
+    _heartbeat?.cancel();
+    _chatUnread.dispose();
+    _groupUnread.dispose();
+    _totalUnread.dispose();
+    _tabFade.dispose();
+    _navGlide.dispose();
+    _navPosition.dispose();
+    _pages.dispose();
     super.dispose();
   }
 
-  // ── Build the correct AppBar based on state ───────────────────────────────
+  void _selectTab(int index) {
+    if (index == _currentIndex) return;
+    if (_isChatSelecting) _clearChatSelection();
+    FocusManager.instance.primaryFocus?.unfocus();
+    if ((index - _currentIndex).abs() == 1) {
+      // Neighbour: slide to it (the hump follows the page).
+      _pages.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 320),
+        curve: Curves.easeOutCubic,
+      );
+      return;
+    }
+    // Further away: switch at once (no need to build the tabs in between)
+    // and let the hump glide across on its own.
+    final from = _navPosition.value;
+    _jumping = true;
+    _pages.jumpToPage(index);
+    _tabFade.forward(from: 0.35);
+    final glide = Tween<double>(
+      begin: from,
+      end: index.toDouble(),
+    ).animate(CurvedAnimation(parent: _navGlide, curve: Curves.easeOutCubic));
+    void tick() => _navPosition.value = glide.value;
+    glide.addListener(tick);
+    _navGlide.forward(from: 0).whenCompleteOrCancel(() {
+      glide.removeListener(tick);
+      _jumping = false;
+    });
+  }
+
+  void _onPageChanged(int index) {
+    if (index == _currentIndex) return;
+    if (index == _callsTab) unawaited(CallLinks.markMissedSeen());
+    if (_isChatSelecting) _clearChatSelection();
+    setState(() => _currentIndex = index);
+  }
+
+  Widget _fragment(int index) {
+    final Widget child = switch (index) {
+      _peopleTab => const UsersFragment(),
+      _profileTab => const ProfileFragment(),
+      _chatsTab => LayoutBuilder(
+        builder: (context, box) {
+          final list = ChatFragment(
+            key: _chatFragmentKey,
+            onSelectionChanged: _onChatSelectionChanged,
+          );
+          // Tablet / unfolded / wide window: list and chat side by side.
+          TwoPane.active = box.maxWidth >= TwoPane.minWidth;
+          if (!TwoPane.active) return list;
+          return Row(
+            children: [
+              SizedBox(width: 380, child: list),
+              const VerticalDivider(width: 1),
+              const Expanded(child: ChatPane()),
+            ],
+          );
+        },
+      ),
+      _callsTab => CallsFragment(key: _callsKey),
+      _ => const HomeFragment(),
+    };
+    return _KeepAlive(child: child);
+  }
+
+  /// Extra actions of the current tab, shown under the ⋮ button. Empty for
+  /// tabs that only have Notifications and Settings.
+  Future<void> _showMyQr() async {
+    final me = await UserCache.instance.get(_uid);
+    if (!mounted || me == null || me.username.isEmpty) return;
+    await showQrSheet(
+      context,
+      title: me.name,
+      subtitle: 'Scan to add me on Amigos'.tr,
+      link: DeepLinks.profile(me.username),
+    );
+  }
+
+  /// Opens the profile a scanned or tapped profile link points to.
+  Future<void> _openProfileLink(String username) async {
+    final uid = await UsernameService.uidOf(username);
+    final nav = NotificationService.navigatorKey.currentState;
+    if (uid == null || nav == null) {
+      if (mounted) showAppSnack(context, 'User not found'.tr, error: true);
+      return;
+    }
+    if (uid == _uid) {
+      _selectTab(_profileTab);
+      return;
+    }
+    await nav.pushNamed(AppRoutes.otherUserProfile, arguments: uid);
+  }
+
+  List<({IconData icon, String label, VoidCallback onTap})> _moreActions() {
+    void go(String route) => Navigator.pushNamed(context, route);
+    return switch (_currentIndex) {
+      _chatsTab => [
+        (
+          icon: Icons.group_add_outlined,
+          label: 'New group'.tr,
+          onTap: () => go(AppRoutes.groupCreate),
+        ),
+        (
+          icon: Icons.manage_search_rounded,
+          label: 'Search messages'.tr,
+          onTap: () => go(AppRoutes.globalSearch),
+        ),
+        (
+          icon: Icons.star_outline_rounded,
+          label: 'Starred messages'.tr,
+          onTap: () => go(AppRoutes.starredMessages),
+        ),
+        (
+          icon: Icons.archive_outlined,
+          label: 'Archived chats'.tr,
+          onTap: () => go(AppRoutes.archived),
+        ),
+        (
+          icon: Icons.lock_outline_rounded,
+          label: 'Locked chats'.tr,
+          onTap: () => openLockedChats(context),
+        ),
+      ],
+      _profileTab => [
+        (
+          icon: Icons.add_box_outlined,
+          label: 'Create story'.tr,
+          onTap: () => go(AppRoutes.addPost),
+        ),
+        (icon: Icons.qr_code_rounded, label: 'My QR code'.tr, onTap: _showMyQr),
+      ],
+      _peopleTab => [
+        (
+          icon: Icons.qr_code_scanner_rounded,
+          label: 'Scan QR code'.tr,
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const ScanQrScreen()),
+          ),
+        ),
+        (
+          icon: Icons.near_me_outlined,
+          label: 'People nearby'.tr,
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const NearbyScreen()),
+          ),
+        ),
+        (icon: Icons.qr_code_rounded, label: 'My QR code'.tr, onTap: _showMyQr),
+      ],
+      _callsTab => [
+        (
+          icon: Icons.add_link_rounded,
+          label: 'Create call link'.tr,
+          onTap: () => CallLinks.create(context),
+        ),
+        (
+          icon: Icons.delete_outline_rounded,
+          label: 'Clear call history'.tr,
+          onTap: () => _callsKey.currentState?.confirmClear(),
+        ),
+      ],
+      _homeTab => [
+        (
+          icon: Icons.add_a_photo_outlined,
+          label: 'Create story'.tr,
+          onTap: () => go(AppRoutes.addPost),
+        ),
+      ],
+      _ => const [],
+    };
+  }
+
+  // ── App bar ────────────────────────────────────────────────────────────────
   PreferredSizeWidget _buildAppBar() {
-    // Chat selection mode AppBar
-    if (_currentIndex == 0 && _isChatSelecting) {
+    if (_currentIndex == _chatsTab && _isChatSelecting) {
       return AppBar(
         backgroundColor: AppColors.primaryDark,
         leading: IconButton(
-          icon: const Icon(Icons.close),
+          icon: const Icon(Icons.close_rounded),
           onPressed: _clearChatSelection,
         ),
         title: Text('${_selectedChatIds.length} selected'),
         actions: [
           IconButton(
-            icon: const Icon(Icons.delete_outline),
-            tooltip: 'Delete selected',
-            onPressed: () {
-              // Trigger delete via a GlobalKey on ChatFragment
-              _chatFragmentKey.currentState?.deleteSelected(_selectedChatIds);
-            },
+            icon: const Icon(Icons.push_pin_outlined),
+            tooltip: 'Pin / unpin'.tr,
+            onPressed: () => _chatFragmentKey.currentState?.pinSelected(
+              Set.of(_selectedChatIds),
+            ),
           ),
+          IconButton(
+            icon: const Icon(Icons.favorite_border_rounded),
+            tooltip: 'Favourite'.tr,
+            onPressed: () => _chatFragmentKey.currentState?.favouriteSelected(
+              Set.of(_selectedChatIds),
+            ),
+          ),
+          IconButton(
+            icon: const Icon(Icons.notifications_off_outlined),
+            tooltip: 'Mute / unmute'.tr,
+            onPressed: () => _chatFragmentKey.currentState?.muteSelected(
+              Set.of(_selectedChatIds),
+            ),
+          ),
+          IconButton(
+            icon: const Icon(Icons.archive_outlined),
+            tooltip: 'Archive'.tr,
+            onPressed: () => _chatFragmentKey.currentState?.archiveSelected(
+              Set.of(_selectedChatIds),
+            ),
+          ),
+          if (!(_chatFragmentKey.currentState?.selectionHasGroup ?? false))
+            IconButton(
+              icon: const Icon(Icons.delete_outline_rounded),
+              tooltip: 'Delete selected'.tr,
+              onPressed: () => _chatFragmentKey.currentState?.deleteSelected(
+                Set.of(_selectedChatIds),
+              ),
+            ),
         ],
       );
     }
 
-    // Default AppBar
+    final more = _moreActions();
     return AppBar(
       automaticallyImplyLeading: false,
-      title: Text(_titles[_currentIndex]),
+      titleSpacing: 20,
+      title: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 200),
+        transitionBuilder: (child, animation) => FadeTransition(
+          opacity: animation,
+          child: SlideTransition(
+            position: Tween<Offset>(
+              begin: const Offset(0, 0.25),
+              end: Offset.zero,
+            ).animate(animation),
+            child: child,
+          ),
+        ),
+        layoutBuilder: (current, previous) => Stack(
+          alignment: Alignment.centerLeft,
+          children: [...previous, ?current],
+        ),
+        child: Text(
+          _title(_currentIndex),
+          key: ValueKey(_currentIndex),
+          style: const TextStyle(fontSize: 23, fontWeight: FontWeight.w800),
+        ),
+      ),
       actions: [
         StreamBuilder<int>(
-          stream: _firestoreService.streamUnreadNotificationCount(
-            FirebaseAuth.instance.currentUser?.uid ?? '',
-          ),
+          stream: _notificationCount,
           builder: (context, snap) {
-            final count = snap.data ?? 0;
-            return SizedBox(
-              width: 48,
-              height: 48,
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  IconButton(
-                    icon: const Icon(Icons.notifications_outlined),
-                    onPressed: () =>
-                        Navigator.pushNamed(context, AppRoutes.notification),
-                  ),
-                  if (count > 0)
-                    Positioned(
-                      right: 4,
-                      top: 4,
-                      child: Container(
-                        padding: const EdgeInsets.all(3),
-                        decoration: const BoxDecoration(
-                          color: Colors.red,
-                          shape: BoxShape.circle,
-                        ),
-                        constraints: const BoxConstraints(
-                          minWidth: 16,
-                          minHeight: 16,
-                        ),
-                        child: Text(
-                          count > 99 ? '99+' : '$count',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 9,
-                            fontWeight: FontWeight.bold,
-                          ),
-                          textAlign: TextAlign.center,
-                        ),
-                      ),
-                    ),
-                ],
+            return _Badged(
+              count: snap.data ?? 0,
+              child: IconButton(
+                icon: const Icon(Icons.notifications_none_rounded),
+                tooltip: 'Notifications'.tr,
+                onPressed: () =>
+                    Navigator.pushNamed(context, AppRoutes.notification),
               ),
             );
           },
         ),
+        IconButton(
+          icon: const Icon(Icons.settings_outlined),
+          tooltip: 'Settings'.tr,
+          onPressed: () => Navigator.pushNamed(context, AppRoutes.settings),
+        ),
+        if (more.isNotEmpty)
+          PopupMenuButton<int>(
+            icon: const Icon(Icons.more_vert_rounded),
+            onSelected: (i) => more[i].onTap(),
+            itemBuilder: (_) => [
+              for (var i = 0; i < more.length; i++)
+                PopupMenuItem<int>(
+                  value: i,
+                  child: Row(
+                    children: [
+                      Icon(
+                        more[i].icon,
+                        size: 21,
+                        color: AppColors.textSecondary,
+                      ),
+                      const SizedBox(width: 14),
+                      Text(more[i].label),
+                    ],
+                  ),
+                ),
+            ],
+          )
+        else
+          const SizedBox(width: 6),
       ],
     );
   }
 
-  final GlobalKey<ChatFragmentState> _chatFragmentKey =
-      GlobalKey<ChatFragmentState>();
+  late final Stream<int> _notificationCount = _firestoreService
+      .streamUnreadNotificationCount(_uid);
 
   @override
   Widget build(BuildContext context) {
     return PopScope(
-      canPop: false,
+      // Back: leave selection mode → go to the Chats tab → then exit.
+      canPop: !_isChatSelecting && _currentIndex == _chatsTab,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (_isChatSelecting) {
+          _clearChatSelection();
+        } else {
+          _selectTab(_chatsTab);
+        }
+      },
       child: Scaffold(
+        // The pages scroll on underneath the bottom bar; each list leaves
+        // room at its end (the bar's height arrives as bottom padding).
+        extendBody: true,
         appBar: _buildAppBar(),
-        body: IndexedStack(index: _currentIndex, children: _fragments),
-        bottomNavigationBar: NavigationBar(
-          selectedIndex: _currentIndex,
-          onDestinationSelected: (index) {
-            // Clear chat selection when leaving Chats tab
-            if (_isChatSelecting) _clearChatSelection();
-            setState(() => _currentIndex = index);
-          },
-          backgroundColor: Colors.white,
-          indicatorColor: AppColors.primary.withValues(alpha: 0.15),
-          destinations: const [
-            NavigationDestination(
-              icon: Icon(Icons.chat_bubble_outline),
-              selectedIcon: Icon(Icons.chat_bubble, color: AppColors.primary),
-              label: 'Chats',
+        body: Column(
+          children: [
+            const NetworkBanner(),
+            const RestoreProgress(banner: true),
+            // A voice message that keeps playing after leaving its chat.
+            const MiniVoicePlayer(),
+            Expanded(
+              child: FadeTransition(
+                opacity: CurvedAnimation(
+                  parent: _tabFade,
+                  curve: Curves.easeOut,
+                ),
+                child: PageView.builder(
+                  controller: _pages,
+                  itemCount: _tabCount,
+                  // Swipe left / right between tabs (not while selecting chats).
+                  physics: _isChatSelecting
+                      ? const NeverScrollableScrollPhysics()
+                      : const PageScrollPhysics(),
+                  onPageChanged: _onPageChanged,
+                  itemBuilder: (_, index) => _fragment(index),
+                ),
+              ),
             ),
-            NavigationDestination(
-              icon: Icon(Icons.group_outlined),
-              selectedIcon: Icon(Icons.group, color: AppColors.primary),
-              label: 'Groups',
+          ],
+        ),
+        bottomNavigationBar: CurvedNavBar(
+          position: _navPosition,
+          onTap: _selectTab,
+          items: [
+            CurvedNavItem(
+              icon: Icons.people_outline_rounded,
+              selectedIcon: Icons.people_rounded,
+              label: 'People'.tr,
             ),
-            NavigationDestination(
-              icon: Icon(Icons.home_outlined),
-              selectedIcon: Icon(Icons.home, color: AppColors.primary),
-              label: 'Home',
+            CurvedNavItem(
+              icon: Icons.person_outline_rounded,
+              selectedIcon: Icons.person_rounded,
+              label: 'Profile'.tr,
             ),
-            NavigationDestination(
-              icon: Icon(Icons.person_outline),
-              selectedIcon: Icon(Icons.person, color: AppColors.primary),
-              label: 'Profile',
+            CurvedNavItem(
+              icon: Icons.chat_bubble_outline_rounded,
+              selectedIcon: Icons.chat_bubble_rounded,
+              label: 'Chats'.tr,
+              badge: _totalUnread,
             ),
-            NavigationDestination(
-              icon: Icon(Icons.people_outline),
-              selectedIcon: Icon(Icons.people, color: AppColors.primary),
-              label: 'Users',
+            CurvedNavItem(
+              icon: Icons.auto_stories_outlined,
+              selectedIcon: Icons.auto_stories_rounded,
+              label: 'Story'.tr,
+            ),
+            CurvedNavItem(
+              icon: Icons.call_outlined,
+              selectedIcon: Icons.call_rounded,
+              label: 'Calls'.tr,
+              badge: CallLinks.missed,
             ),
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Keeps a tab's state (scroll position, listeners) while another is shown.
+class _KeepAlive extends StatefulWidget {
+  final Widget child;
+  const _KeepAlive({required this.child});
+
+  @override
+  State<_KeepAlive> createState() => _KeepAliveState();
+}
+
+class _KeepAliveState extends State<_KeepAlive>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return widget.child;
+  }
+}
+
+class _Badged extends StatelessWidget {
+  final int count;
+  final Widget child;
+  const _Badged({required this.count, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      clipBehavior: Clip.none,
+      alignment: Alignment.center,
+      children: [
+        child,
+        Positioned(
+          right: 6,
+          top: 8,
+          child: PopSwitcher(
+            child: count > 0
+                ? Container(
+                    key: ValueKey(count),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 1.5,
+                    ),
+                    constraints: const BoxConstraints(minWidth: 17),
+                    decoration: BoxDecoration(
+                      color: AppColors.accent,
+                      borderRadius: BorderRadius.circular(9),
+                      border: Border.all(
+                        color: AppColors.background,
+                        width: 1.5,
+                      ),
+                    ),
+                    child: Text(
+                      count > 99 ? '99+' : '$count',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  )
+                : const SizedBox.shrink(key: ValueKey('none')),
+          ),
+        ),
+      ],
     );
   }
 }

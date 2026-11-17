@@ -1,0 +1,30 @@
+<en-US>
+Welcome to Amigos!
+• Private chats with end-to-end encrypted messages
+• Voice and video calls, group calls and call links
+• Stories with photos, videos, polls and questions
+• Groups with admins, invite links and @mentions
+• Photos, videos with captions, voice notes, documents and live location
+• Private mode, locked chats, view once and two-step PIN
+• Backup to Google Drive and multiple accounts on one phone
+</en-US>
+<hi-IN>
+Amigos में आपका स्वागत है!
+• एंड-टू-एंड एन्क्रिप्टेड मैसेज के साथ प्राइवेट चैट
+• वॉइस और वीडियो कॉल, ग्रुप कॉल और कॉल लिंक
+• फ़ोटो, वीडियो, पोल और सवालों वाली स्टोरी
+• एडमिन, इनवाइट लिंक और @मेंशन वाले ग्रुप
+• कैप्शन वाली फ़ोटो और वीडियो, वॉइस नोट, डॉक्यूमेंट और लाइव लोकेशन
+• प्राइवेट मोड, लॉक्ड चैट, व्यू वन्स और टू-स्टेप PIN
+• Google Drive पर बैकअप और एक फ़ोन पर कई अकाउंट
+</hi-IN>
+<mr-IN>
+Amigos मध्ये तुमचे स्वागत आहे!
+• एंड-टू-एंड एन्क्रिप्टेड मेसेजसह प्रायव्हेट चॅट
+• व्हॉइस आणि व्हिडिओ कॉल, ग्रुप कॉल आणि कॉल लिंक
+• फोटो, व्हिडिओ, पोल आणि प्रश्नांसह स्टोरी
+• ॲडमिन, इनव्हाइट लिंक आणि @मेन्शनसह ग्रुप
+• कॅप्शनसह फोटो आणि व्हिडिओ, व्हॉइस नोट, डॉक्युमेंट आणि लाइव्ह लोकेशन
+• प्रायव्हेट मोड, लॉक केलेल्या चॅट, व्ह्यू वन्स आणि टू-स्टेप PIN
+• Google Drive वर बॅकअप आणि एका फोनवर अनेक अकाउंट
+</mr-IN>

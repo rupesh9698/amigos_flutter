@@ -1,359 +1,203 @@
-import 'package:amigos/config/cache_config.dart';
-import 'package:amigos/widgets/chat/image_preview_dialog.dart';
-import 'package:flutter/material.dart';
+import 'package:amigos/l10n/l10n.dart';
+import 'dart:async';
+
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+
 import '../../config/app_colors.dart';
 import '../../config/app_routes.dart';
 import '../../models/message_model.dart';
-import '../../models/starred_message_model.dart';
-import '../../services/encryption_service.dart';
+import '../../services/chat_repository.dart';
 import '../../services/firestore_service.dart';
-import '../call/video_player_screen.dart';
+import '../../services/user_cache.dart';
+import '../../widgets/chat/message_bubble.dart';
+import '../../widgets/common/animations.dart';
 
-class StarredMessagesScreen extends StatelessWidget {
+/// Starred messages, read straight from the on-device store.
+class StarredMessagesScreen extends StatefulWidget {
   const StarredMessagesScreen({super.key});
 
-  void _navigateToChat(
-      BuildContext context,
-      StarredMessageModel item,
-      String currentUid,
-      ) {
-    if (item.isGroup) {
+  @override
+  State<StarredMessagesScreen> createState() => _StarredMessagesScreenState();
+}
+
+class _StarredMessagesScreenState extends State<StarredMessagesScreen> {
+  final ChatRepository _repo = ChatRepository.instance;
+  final String _me = FirebaseAuth.instance.currentUser!.uid;
+
+  List<MessageModel>? _messages;
+  final Map<String, String> _titles = {};
+  StreamSubscription<String>? _sub;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+    _sub = _repo.changes.listen((_) => _load());
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    final list = await _repo.starredMessages();
+    if (!mounted) return;
+    setState(() => _messages = list);
+    for (final m in list) {
+      _resolveTitle(m);
+    }
+  }
+
+  String _peerOf(MessageModel m) {
+    final uids = m.convId.split('_');
+    return uids.firstWhere((u) => u != _me, orElse: () => uids.first);
+  }
+
+  Future<void> _resolveTitle(MessageModel m) async {
+    if (_titles.containsKey(m.convId)) return;
+    _titles[m.convId] = '';
+    String title;
+    if (m.isGroup) {
+      title = (await FirestoreService().getGroup(m.convId))?.name ?? 'Group';
+    } else {
+      title = (await UserCache.instance.get(_peerOf(m)))?.name ?? 'Chat'.tr;
+    }
+    if (mounted) setState(() => _titles[m.convId] = title);
+  }
+
+  /// Opens the chat at [m]. Back from there goes to the chat list, not
+  /// back to this list (it replaces everything above the home screen).
+  void _open(MessageModel m) {
+    bool home(Route<dynamic> r) => r.isFirst;
+    if (m.isGroup) {
       Navigator.pushNamedAndRemoveUntil(
         context,
         AppRoutes.groupChat,
-            (route) => route.isFirst,
-        arguments: {
-          'groupId': item.chatId,
-          'scrollToMessageId': item.messageId,  // ← ADD
-        },
+        home,
+        arguments: {'groupId': m.convId, 'scrollToMessageId': m.id},
       );
     } else {
-      final uids = item.chatId.split('_');
-      final otherUid = uids.firstWhere(
-            (uid) => uid != currentUid,
-        orElse: () => uids.first,
-      );
       Navigator.pushNamedAndRemoveUntil(
         context,
         AppRoutes.chat,
-            (route) => route.isFirst,
-        arguments: {
-          'otherUid': otherUid,
-          'scrollToMessageId': item.messageId,  // ← ADD
-        },
+        home,
+        arguments: {'otherUid': _peerOf(m), 'scrollToMessageId': m.id},
       );
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final currentUid = FirebaseAuth.instance.currentUser!.uid;
-    final firestoreService = FirestoreService();
+    final messages = _messages;
 
     return Scaffold(
       backgroundColor: AppColors.background,
-      appBar: AppBar(title: const Text('Starred Messages')),
-      body: StreamBuilder<List<StarredMessageModel>>(
-        stream: firestoreService.streamStarredMessages(currentUid),
-        builder: (context, snap) {
-          if (snap.connectionState == ConnectionState.waiting) {
-            return const Center(child: CircularProgressIndicator());
-          }
+      appBar: AppBar(title: Text('Starred messages'.tr)),
+      body: messages == null
+          ? const Center(child: CircularProgressIndicator())
+          : messages.isEmpty
+          ? EmptyState(
+              icon: Icons.star_outline_rounded,
+              title: 'No starred messages'.tr,
+              message:
+                  'Long-press any message and tap the star to keep it handy here.'
+                      .tr,
+            )
+          : ListView.builder(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              itemCount: messages.length,
+              itemBuilder: (context, index) {
+                final m = messages[index];
+                final mine = m.senderId == _me;
+                final title = _titles[m.convId] ?? '';
 
-          final starred = snap.data ?? [];
-
-          if (starred.isEmpty) {
-            return Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(
-                    Icons.star_border,
-                    size: 72,
-                    color: AppColors.textSecondary.withValues(alpha: 0.4),
-                  ),
-                  const SizedBox(height: 16),
-                  const Text(
-                    'No Starred Messages',
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w600,
-                      color: AppColors.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'Long press a message and tap\nthe star to save it here.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: AppColors.textSecondary),
-                  ),
-                ],
-              ),
-            );
-          }
-
-          return ListView.separated(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            itemCount: starred.length,
-            separatorBuilder: (_, _) => const Divider(height: 1, indent: 16),
-            itemBuilder: (context, index) {
-              final item = starred[index];
-              final isSentByMe = item.senderId == currentUid;
-
-              // Derive chat key for decryption
-              String chatKey;
-              if (item.isGroup) {
-                chatKey = firestoreService.getGroupEncryptionKey(item.chatId);
-              } else {
-                // chatId is sorted uid1_uid2
-                final uids = item.chatId.split('_');
-                chatKey = uids.length == 2
-                    ? EncryptionService.deriveChatKey(uids[0], uids[1])
-                    : item.chatId;
-              }
-
-              String contentPreview;
-              if (item.type == MessageType.text) {
-                contentPreview = EncryptionService.decrypt(
-                  item.content,
-                  chatKey,
-                );
-              } else if (item.type == MessageType.gif) {
-                contentPreview = '🎞 GIF';
-              } else {
-                contentPreview = '📷 Photo';
-              }
-
-              return InkWell(
-                onTap: () {
-                  if (item.type == MessageType.video && item.imageUrl != null) {
-                    // Open video player directly
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) =>
-                            VideoPlayerScreen(videoUrl: item.imageUrl!),
-                      ),
-                    );
-                  } else if ((item.type == MessageType.image ||
-                          item.type == MessageType.gif) &&
-                      item.imageUrl != null) {
-                    // Open image preview directly
-                    Navigator.of(context).push(
-                      PageRouteBuilder(
-                        opaque: true,
-                        barrierColor: Colors.black,
-                        pageBuilder: (_, _, _) => ImagePreviewDialog(
-                          imageUrl: item.imageUrl!,
-                          isGif: item.type == MessageType.gif,
-                        ),
-                      ),
-                    );
-                  } else if (item.type == MessageType.text) {
-                    // Navigate to the specific chat and scroll to message
-                    _navigateToChat(context, item, currentUid);
-                  }
-                },
-                onLongPress: () async {
-                  final confirm = await showDialog<bool>(
-                    context: context,
-                    builder: (ctx) => AlertDialog(
-                      title: const Text('Unstar Message'),
-                      content: const Text('Remove this message from starred?'),
-                      actions: [
-                        TextButton(
-                          onPressed: () => Navigator.pop(ctx, false),
-                          child: const Text('Cancel'),
-                        ),
-                        TextButton(
-                          onPressed: () => Navigator.pop(ctx, true),
-                          child: const Text(
-                            'Unstar',
-                            style: TextStyle(color: AppColors.error),
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                  if (confirm == true) {
-                    await firestoreService.unstarMessage(
-                      userId: currentUid,
-                      messageId: item.messageId,
-                    );
-                  }
-                },
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 12,
-                  ),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      // Star icon
-                      const Icon(Icons.star, color: Colors.amber, size: 20),
-                      const SizedBox(width: 12),
-
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            // Chat name + time
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    item.chatName,
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w600,
-                                      fontSize: 14,
-                                      color: AppColors.textPrimary,
-                                    ),
-                                  ),
+                return FadeSlideIn(
+                  key: ValueKey(m.id),
+                  index: index,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                    child: Material(
+                      color: AppColors.surface,
+                      borderRadius: BorderRadius.circular(16),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(16),
+                        onTap: () => _open(m),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(6, 10, 6, 6),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
                                 ),
-                                Text(
-                                  DateFormat(
-                                    'MMM d, h:mm a',
-                                  ).format(item.originalTimestamp),
-                                  style: const TextStyle(
-                                    fontSize: 11,
-                                    color: AppColors.textSecondary,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 4),
-
-                            // Message preview
-                            if (item.type == MessageType.text)
-                              Text(
-                                contentPreview,
-                                style: const TextStyle(
-                                  fontSize: 14,
-                                  color: AppColors.textPrimary,
-                                ),
-                                maxLines: 3,
-                                overflow: TextOverflow.ellipsis,
-                              )
-                            else if (item.type == MessageType.video)
-                              GestureDetector(
-                                onTap: () => Navigator.push(
-                                  context,
-                                  MaterialPageRoute(
-                                    builder: (_) => VideoPlayerScreen(
-                                      videoUrl: item.imageUrl!,
-                                    ),
-                                  ),
-                                ),
-                                child: Stack(
-                                  alignment: Alignment.center,
+                                child: Row(
                                   children: [
-                                    ClipRRect(
-                                      borderRadius: BorderRadius.circular(8),
-                                      child:
-                                          item.content.isNotEmpty &&
-                                              item.content.startsWith('http')
-                                          ? CachedNetworkImage(
-                                              imageUrl: item.content,
-                                              cacheManager:
-                                                  AmigosImageCacheManager
-                                                      .instance,
-                                              height: 120,
-                                              width: 120,
-                                              fit: BoxFit.cover,
-                                            )
-                                          : Container(
-                                              height: 120,
-                                              width: 120,
-                                              color: Colors.black45,
-                                              child: const Icon(
-                                                Icons.videocam,
-                                                color: Colors.white54,
-                                                size: 40,
-                                              ),
-                                            ),
+                                    Icon(
+                                      m.isGroup
+                                          ? Icons.groups_rounded
+                                          : Icons.person_rounded,
+                                      size: 16,
+                                      color: AppColors.primary,
                                     ),
-                                    Container(
-                                      width: 36,
-                                      height: 36,
-                                      decoration: BoxDecoration(
-                                        color: Colors.black.withValues(
-                                          alpha: 0.6,
+                                    const SizedBox(width: 6),
+                                    Expanded(
+                                      child: Text(
+                                        mine ? 'You · $title' : title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w700,
+                                          color: AppColors.primary,
                                         ),
-                                        shape: BoxShape.circle,
                                       ),
-                                      child: const Icon(
-                                        Icons.play_arrow,
-                                        color: Colors.white,
+                                    ),
+                                    Text(
+                                      DateFormat(
+                                        'd MMM yyyy',
+                                      ).format(m.timestamp),
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: AppColors.textSecondary,
+                                      ),
+                                    ),
+                                    IconButton(
+                                      tooltip: 'Unstar'.tr,
+                                      visualDensity: VisualDensity.compact,
+                                      icon: const Icon(
+                                        Icons.star_rounded,
+                                        color: Colors.amber,
                                         size: 22,
                                       ),
+                                      onPressed: () =>
+                                          _repo.setStarred(m, false),
                                     ),
                                   ],
                                 ),
-                              )
-                            else if (item.imageUrl != null)
-                                ClipRRect(
-                                  borderRadius: BorderRadius.circular(8),
-                                  child: item.type == MessageType.gif
-                                      ? Image.network(
-                                    item.imageUrl!,
-                                    height: 120, width: 120, fit: BoxFit.cover,
-                                    gaplessPlayback: true,
-                                    errorBuilder: (_, _, _) => _DeletedMediaPlaceholder(),
-                                  )
-                                      : CachedNetworkImage(
-                                    imageUrl: item.imageUrl!,
-                                    cacheManager: AmigosImageCacheManager.instance,
-                                    height: 120, width: 120, fit: BoxFit.cover,
-                                    errorWidget: (_, _, _) => _DeletedMediaPlaceholder(),
-                                  ),
-                                ),
-                            const SizedBox(height: 4),
-                            Text(
-                              isSentByMe ? 'You' : item.chatName,
-                              style: const TextStyle(
-                                fontSize: 12,
-                                color: AppColors.textSecondary,
                               ),
-                            ),
-                          ],
+                              // The real bubble, non-interactive: tapping the
+                              // card jumps to it inside its chat.
+                              IgnorePointer(
+                                child: MessageBubble(
+                                  message: m.copyWith(isStarred: false),
+                                  isSent: mine,
+                                  bubbleContext: context,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                    ],
+                    ),
                   ),
-                ),
-              );
-            },
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _DeletedMediaPlaceholder extends StatelessWidget {
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 120, height: 120,
-      decoration: BoxDecoration(
-        color: Colors.grey.shade200,
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(Icons.hide_image_outlined,
-              color: Colors.grey.shade400, size: 32),
-          const SizedBox(height: 4),
-          Text('Deleted',
-              style: TextStyle(
-                  fontSize: 11, color: Colors.grey.shade500)),
-        ],
-      ),
+                );
+              },
+            ),
     );
   }
 }

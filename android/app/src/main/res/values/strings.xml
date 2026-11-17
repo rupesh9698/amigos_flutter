@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- default_web_client_id is generated from google-services.json at build time. -->
+    <string name="widget_description">Unread messages at a glance</string>
+</resources>

@@ -24,6 +24,59 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Amigos checks which of your contacts use Amigos. Your contacts stay on your phone.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Amigos uses your location only when you choose to share it in a chat.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Amigos uses Face ID to unlock the app and locked chats.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Amigos uses the camera for video calls and to take photos and videos you share.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Amigos uses the microphone for voice and video calls and for recording videos.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Amigos needs access to your photos so you can share pictures and videos.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Amigos saves photos and videos you choose to keep to your library.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Amigos uses Bluetooth so calls can use your wireless headset.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+		<string>voip</string>
+		<string>fetch</string>
+		<string>remote-notification</string>
+	</array>
+	<key>FirebaseAppDelegateProxyEnabled</key>
+	<true/>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>https</string>
+		<string>itms-apps</string>
+	</array>
+	<key>GIDClientID</key>
+	<string>370354212447-ef0ln5d6gekjdksbe9q6k6gdndh5qakf.apps.googleusercontent.com</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>com.googleusercontent.apps.370354212447-ef0ln5d6gekjdksbe9q6k6gdndh5qakf</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.chat.amigos.links</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>amigos</string>
+			</array>
+		</dict>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

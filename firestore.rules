@@ -1,0 +1,284 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isLoggedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return request.auth.uid == userId;
+    }
+
+    // A 1:1 chat id is "<uidA>_<uidB>", so membership can be read off the id
+    // itself (works even before the chat document exists).
+    function inChat(chatId) {
+      return isLoggedIn() && request.auth.uid in chatId.split('_');
+    }
+
+    function groupExists(groupId) {
+      return exists(/databases/$(database)/documents/groups/$(groupId));
+    }
+
+    function inGroup(groupId) {
+      return isLoggedIn() &&
+        request.auth.uid in
+          get(/databases/$(database)/documents/groups/$(groupId)).data.members;
+    }
+
+    // ── Profiles ────────────────────────────────────────────────────────────
+    match /users/{userId} {
+      allow read: if isLoggedIn();
+      allow write: if isOwner(userId);
+    }
+
+    // People nearby: a rough area, only while that screen is open.
+    match /nearby/{userId} {
+      allow read: if isLoggedIn();
+      allow write: if isOwner(userId);
+    }
+
+    // Two-step PIN (hash, tries): only the twoStep function reads or
+    // writes it, never a client.
+    match /security/{userId} {
+      allow read, write: if false;
+    }
+
+    // Saved accounts ("switch account"): hashes of the per-phone keys.
+    // Only the accountSwitch function reads or writes these.
+    match /accountKeys/{userId} {
+      allow read, write: if false;
+    }
+
+    // Unique usernames: usernames/{lower-case name} -> { uid }.
+    // You can only claim a name for yourself, and only release your own.
+    match /usernames/{name} {
+      allow read: if isLoggedIn();
+      allow create, update: if isLoggedIn() &&
+        request.resource.data.uid == request.auth.uid &&
+        (resource == null || resource.data.uid == request.auth.uid);
+      allow delete: if isLoggedIn() && resource.data.uid == request.auth.uid;
+    }
+
+    // Reports about users: anyone signed in can file one about someone
+    // else; only the Firebase console can read them.
+    // Who still has to download a chat file (see the onMediaRelayDone
+    // function). Senders add recipients; a recipient may only take itself
+    // off. Nobody can delete the record or change which file it is about.
+    match /mediaRelay/{fileId} {
+      allow get: if isLoggedIn();
+      allow create: if isLoggedIn() &&
+        request.resource.data.keys().hasOnly(['path', 'pending', 'updatedAt']) &&
+        request.resource.data.pending is list;
+      allow update: if isLoggedIn() &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['pending', 'updatedAt']) &&
+        (
+          // sending / forwarding: only adds people
+          request.resource.data.pending.hasAll(resource.data.pending) ||
+          // a recipient who now has the file
+          request.resource.data.pending ==
+            resource.data.pending.removeAll([request.auth.uid])
+        );
+      allow delete: if false;
+    }
+
+    // Scheduled messages (already end-to-end encrypted): only their sender
+    // may see or cancel them; the sendScheduledMessages function delivers.
+    match /scheduledMessages/{msgId} {
+      allow create: if isLoggedIn() &&
+        request.resource.data.senderId == request.auth.uid;
+      allow read, delete: if isLoggedIn() &&
+        resource.data.senderId == request.auth.uid;
+    }
+
+    match /reports/{reportId} {
+      allow create: if isLoggedIn() &&
+        request.resource.data.reporterId == request.auth.uid;
+      allow read, update, delete: if false;
+    }
+
+    // Live location. Each member of a conversation may publish their own
+    // position there; it is encrypted with a key shared only inside the
+    // conversation's end-to-end encrypted messages. 1:1 chat ids look like
+    // "<uidA>_<uidB>", group ids contain no underscore.
+    match /liveLocations/{convId}/shares/{uid} {
+      allow read: if convId.matches('.*_.*') ? inChat(convId) : inGroup(convId);
+      allow write: if isLoggedIn() && request.auth.uid == uid &&
+        (convId.matches('.*_.*') ? inChat(convId) : inGroup(convId));
+    }
+
+    // In-app update info (written from the Firebase console only).
+    match /app_config/{doc} {
+      allow read: if isLoggedIn();
+      allow write: if false;
+    }
+
+    // ── 1:1 chats ───────────────────────────────────────────────────────────
+    // Chat document: last-message marker, unread counts, delivered / read
+    // watermarks, typing flag.
+    match /chats/{chatId} {
+      allow get, write: if inChat(chatId);
+      // The chat list is a query ("chats where participants contains me").
+      // Firestore only allows a query when the rule can be proven from the
+      // query's own filter, so this must test the participants field — a
+      // check on the document id cannot be proven for a query.
+      allow list: if isLoggedIn() &&
+        request.auth.uid in resource.data.participants;
+    }
+
+    // Relay: end-to-end encrypted messages waiting to be delivered.
+    // Only the two people in the chat can touch them.
+    match /messages/{chatId}/msgs/{msgId} {
+      allow read, write: if inChat(chatId);
+    }
+
+    // ── Groups ──────────────────────────────────────────────────────────────
+    match /groups/{groupId} {
+      allow read: if isLoggedIn();
+      allow create: if isLoggedIn() &&
+        request.auth.uid in request.resource.data.members;
+      // Members update it (new message marker, receipts, add / leave, pins).
+      // Group settings, admins and the invite link: admins only. Name, photo
+      // and description: admins only when "only admins can edit" is on.
+      allow update: if isLoggedIn() &&
+        request.auth.uid in resource.data.members && (
+          request.auth.uid in resource.data.admins ||
+          (
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+              'admins', 'onlyAdminsSend', 'onlyAdminsEdit', 'approveMembers',
+              'inviteCode', 'privateMode'
+            ]) &&
+            (
+              resource.data.get('onlyAdminsEdit', false) == false ||
+              !request.resource.data.diff(resource.data).affectedKeys()
+                .hasAny(['name', 'image', 'description', 'pinned'])
+            )
+          )
+        );
+      allow delete: if isLoggedIn() &&
+        request.auth.uid in resource.data.admins;
+    }
+
+    // Who asked to join through the invite link (written by the server).
+    match /groups/{groupId}/requests/{uid} {
+      allow read, delete: if isLoggedIn() && (
+        request.auth.uid == uid ||
+        request.auth.uid in
+          get(/databases/$(database)/documents/groups/$(groupId)).data.admins
+      );
+    }
+
+    match /groupMessages/{groupId}/msgs/{msgId} {
+      allow read, update, delete: if inGroup(groupId);
+      // "Only admins can send": others may still react / vote (control
+      // messages carry ctl: true).
+      allow create: if inGroup(groupId) && (
+        get(/databases/$(database)/documents/groups/$(groupId)).data
+          .get('onlyAdminsSend', false) == false ||
+        request.auth.uid in
+          get(/databases/$(database)/documents/groups/$(groupId)).data.admins ||
+        request.resource.data.get('ctl', false) == true
+      );
+      // Clean-up after a group has been deleted.
+      allow delete: if isLoggedIn() && !groupExists(groupId);
+    }
+
+    // ── Stories ─────────────────────────────────────────────────────────────
+    // audience "friends": any signed-in user (the app shows friends' only);
+    // audience "close": only the people in `allowed` (the close-friends list
+    // at the time of posting) and the owner.
+    function storyOwner(storyId) {
+      return get(/databases/$(database)/documents/stories/$(storyId)).data.userId;
+    }
+
+    match /stories/{storyId} {
+      allow read: if isLoggedIn() && (
+        resource.data.userId == request.auth.uid ||
+        resource.data.audience == 'friends' ||
+        request.auth.uid in resource.data.get('allowed', [])
+      );
+      allow create: if isLoggedIn() &&
+        request.resource.data.userId == request.auth.uid;
+      allow update: if isLoggedIn() && (
+        resource.data.userId == request.auth.uid ||
+        // story polls / questions: answer only
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['votes'])
+      );
+      allow delete: if isLoggedIn() &&
+        resource.data.userId == request.auth.uid;
+    }
+
+    // Likes and views are private: readable by the person who gave them and
+    // by the story's owner only, so nobody else sees a count.
+    match /stories/{storyId}/likes/{uid} {
+      allow read, delete: if isLoggedIn() &&
+        (request.auth.uid == uid || storyOwner(storyId) == request.auth.uid);
+      allow create, update: if isLoggedIn() && request.auth.uid == uid;
+    }
+
+    match /stories/{storyId}/views/{uid} {
+      allow read, delete: if isLoggedIn() &&
+        (request.auth.uid == uid || storyOwner(storyId) == request.auth.uid);
+      allow create, update: if isLoggedIn() && request.auth.uid == uid;
+    }
+
+    // Story highlights: named collections of kept stories on a profile.
+    match /highlights/{userId}/list/{highlightId} {
+      allow read: if isLoggedIn();
+      allow write: if isOwner(userId);
+    }
+
+    // ── Friends ─────────────────────────────────────────────────────────────
+    match /friendRequests/{requestId} {
+      allow read: if isLoggedIn() &&
+        (resource.data.senderId == request.auth.uid ||
+         resource.data.receiverId == request.auth.uid);
+      allow list: if isLoggedIn();
+      allow create: if isLoggedIn() &&
+        request.resource.data.senderId == request.auth.uid;
+      allow update: if isLoggedIn() &&
+        resource.data.receiverId == request.auth.uid;
+      allow delete: if isLoggedIn() &&
+        (resource == null ||
+         resource.data.senderId == request.auth.uid ||
+         resource.data.receiverId == request.auth.uid);
+    }
+
+    match /friends/{userId}/list/{friendId} {
+      allow read: if isLoggedIn();
+      allow write: if isLoggedIn() &&
+        (isOwner(userId) || request.auth.uid == friendId);
+    }
+
+    // ── Notifications ───────────────────────────────────────────────────────
+    match /notifications/{userId}/list/{notifId} {
+      allow read: if isOwner(userId);
+      allow create: if isLoggedIn();
+      allow update, delete: if isOwner(userId);
+    }
+
+    // ── Calls ───────────────────────────────────────────────────────────────
+    match /calls/{callId} {
+      allow read: if isLoggedIn() && (
+        resource.data.callerId == request.auth.uid ||
+        resource.data.receiverId == request.auth.uid ||
+        ('receiverIds' in resource.data &&
+         request.auth.uid in resource.data.receiverIds)
+      );
+      allow list: if isLoggedIn();
+      allow create: if isLoggedIn() &&
+        request.resource.data.callerId == request.auth.uid;
+      allow update: if isLoggedIn() && (
+        resource.data.callerId == request.auth.uid ||
+        resource.data.receiverId == request.auth.uid ||
+        ('receiverIds' in resource.data &&
+         request.auth.uid in resource.data.receiverIds)
+      );
+      allow delete: if isLoggedIn() &&
+        resource.data.callerId == request.auth.uid;
+    }
+
+  }
+}

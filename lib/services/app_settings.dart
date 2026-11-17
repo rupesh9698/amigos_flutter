@@ -1,0 +1,486 @@
+import '../l10n/l10n.dart';
+import '../config/app_colors.dart';
+import 'package:flutter/material.dart';
+import 'dart:convert';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// When media may download by itself.
+enum AutoDownload { always, wifiOnly, never }
+
+/// Who may see something of mine.
+enum Audience { everyone, friends }
+
+/// Everything the user can choose in Settings, plus per-chat choices
+/// (pinned / archived / muted / locked chats, unsent drafts).
+///
+/// Stored on the phone. The few choices other people's phones or the server
+/// must respect — muted chats, blocked users, last-seen / photo visibility —
+/// are also mirrored onto the user's profile document.
+class AppSettings extends ChangeNotifier {
+  AppSettings._();
+  static final AppSettings instance = AppSettings._();
+
+  late SharedPreferences _prefs;
+  String _uid = '';
+
+  // ── Device-wide ────────────────────────────────────────────────────────────
+  bool onboardingDone = false;
+  double fontScale = 1.0;
+  int wallpaper = 0; // index into [wallpapers]
+  bool enterToSend = false;
+  ThemeMode themeMode = ThemeMode.system;
+
+  /// `system`, `en`, `hi` or `mr`.
+  String language = 'system';
+  AutoDownload photos = AutoDownload.always;
+  AutoDownload videos = AutoDownload.wifiOnly;
+
+  /// Ask for fingerprint / face / PIN when the app is opened.
+  bool appLock = false;
+
+  // ── Per account ────────────────────────────────────────────────────────────
+  bool readReceipts = true;
+  bool showLastSeen = true;
+  Audience photoAudience = Audience.everyone;
+  Set<String> pinned = {};
+  Set<String> archived = {};
+
+  /// Chats and groups marked as favourites (the Favourites filter).
+  Set<String> favourites = {};
+
+  /// People who see "close friends" stories.
+  Set<String> closeFriends = {};
+
+  /// People whose stories are hidden from the Story tab.
+  Set<String> mutedStories = {};
+
+  /// People who never see this user online or their last seen.
+  Set<String> hideOnlineFrom = {};
+  Set<String> muted = {};
+  Set<String> blocked = {};
+
+  /// Chats hidden behind fingerprint / face / PIN.
+  Set<String> locked = {};
+  Map<String, String> drafts = {};
+
+  /// Chat themes chosen per chat (index into ChatTheme.all).
+  Map<String, int> chatThemes = {};
+
+  static const int maxPinned = 3;
+
+  /// Chat background choices (0 = the default soft tint).
+  static const List<int> wallpapers = [
+    0xFFF0EDFA, // lavender (default)
+    0xFFFFFFFF, // white
+    0xFFEAF6F0, // mint
+    0xFFFDF1E7, // peach
+    0xFFE8F1FB, // sky
+    0xFFFBEAF0, // rose
+    0xFFF3F0E6, // sand
+    0xFFE9EBEF, // slate
+  ];
+
+  static const List<double> fontScales = [0.9, 1.0, 1.15, 1.3];
+
+  /// Loads device-wide settings. Call once before `runApp`.
+  Future<void> load() async {
+    _prefs = await SharedPreferences.getInstance();
+    onboardingDone = _prefs.getBool('onboarding_done') ?? false;
+    fontScale = _prefs.getDouble('font_scale') ?? 1.0;
+    wallpaper = (_prefs.getInt('wallpaper') ?? 0).clamp(
+      0,
+      wallpapers.length - 1,
+    );
+    enterToSend = _prefs.getBool('enter_to_send') ?? false;
+    language = _prefs.getString('language') ?? 'system';
+    L10n.use(language);
+    themeMode = switch (_prefs.getString('theme_mode')) {
+      'dark' => ThemeMode.dark,
+      'light' => ThemeMode.light,
+      _ => ThemeMode.system,
+    };
+    photos = _auto(_prefs.getString('auto_photos'), AutoDownload.always);
+    videos = _auto(_prefs.getString('auto_videos'), AutoDownload.wifiOnly);
+    appLock = _prefs.getBool('app_lock') ?? false;
+  }
+
+  static AutoDownload _auto(String? name, AutoDownload fallback) => AutoDownload
+      .values
+      .firstWhere((v) => v.name == name, orElse: () => fallback);
+
+  /// Loads the signed-in account's own choices.
+  Future<void> bindUser(String uid) async {
+    if (_uid == uid) return;
+    _uid = uid;
+    await _prefs.reload();
+    readReceipts = _prefs.getBool('read_receipts_$uid') ?? true;
+    showLastSeen = _prefs.getBool('show_last_seen_$uid') ?? true;
+    photoAudience = _prefs.getString('photo_audience_$uid') == 'friends'
+        ? Audience.friends
+        : Audience.everyone;
+    pinned = _set('pinned_$uid');
+    archived = _set('archived_$uid');
+    favourites = _set('favourites_$uid');
+    closeFriends = _set('closeFriends_$uid');
+    mutedStories = _set('mutedStories_$uid');
+    hideOnlineFrom = _set('hideOnlineFrom_$uid');
+    muted = _set('muted_$uid');
+    blocked = _set('blocked_$uid');
+    locked = _set('locked_$uid');
+    final rawThemes = _prefs.getString('chat_themes_$uid');
+    chatThemes = rawThemes == null
+        ? {}
+        : Map<String, int>.from(jsonDecode(rawThemes) as Map);
+    final rawDrafts = _prefs.getString('drafts_$uid');
+    drafts = rawDrafts == null
+        ? {}
+        : Map<String, String>.from(jsonDecode(rawDrafts) as Map);
+    notifyListeners();
+  }
+
+  /// Background isolates (push handler) read the latest values from disk.
+  Future<void> reloadForBackground(String uid) async {
+    _prefs = await SharedPreferences.getInstance();
+    await _prefs.reload();
+    _uid = uid;
+    muted = _set('muted_$uid');
+    blocked = _set('blocked_$uid');
+    locked = _set('locked_$uid');
+    readReceipts = _prefs.getBool('read_receipts_$uid') ?? true;
+    photos = _auto(_prefs.getString('auto_photos'), AutoDownload.always);
+    videos = _auto(_prefs.getString('auto_videos'), AutoDownload.wifiOnly);
+  }
+
+  void unbind() {
+    _uid = '';
+    pinned = {};
+    archived = {};
+    favourites = {};
+    closeFriends = {};
+    mutedStories = {};
+    hideOnlineFrom = {};
+    muted = {};
+    blocked = {};
+    locked = {};
+    drafts = {};
+    chatThemes = {};
+  }
+
+  Set<String> _set(String key) => (_prefs.getStringList(key) ?? []).toSet();
+
+  DocumentReference<Map<String, dynamic>> get _profile =>
+      FirebaseFirestore.instance.collection('users').doc(_uid);
+
+  Future<void> _mirror(Map<String, dynamic> fields) async {
+    if (_uid.isEmpty) return;
+    try {
+      await _profile.set(fields, SetOptions(merge: true));
+    } catch (e) {
+      debugPrint('settings mirror failed: $e');
+    }
+  }
+
+  // ── Setters ────────────────────────────────────────────────────────────────
+
+  Future<void> completeOnboarding() async {
+    onboardingDone = true;
+    await _prefs.setBool('onboarding_done', true);
+    notifyListeners();
+  }
+
+  Future<void> setFontScale(double value) async {
+    fontScale = value;
+    await _prefs.setDouble('font_scale', value);
+    notifyListeners();
+  }
+
+  Future<void> setLanguage(String choice) async {
+    language = choice;
+    L10n.use(choice);
+    await _prefs.setString('language', choice);
+    notifyListeners();
+  }
+
+  Future<void> setThemeMode(ThemeMode mode) async {
+    themeMode = mode;
+    await _prefs.setString('theme_mode', mode.name);
+    notifyListeners();
+  }
+
+  /// The colour of wallpaper [index] for the current theme: the pastel
+  /// choices are deepened in dark mode so text stays readable.
+  static Color wallpaperColor(int index) {
+    final base = Color(wallpapers[index.clamp(0, wallpapers.length - 1)]);
+    if (!AppColors.dark) return base;
+    return index == 0
+        ? AppColors.chatBackground
+        : Color.lerp(base, const Color(0xFF000000), 0.84)!;
+  }
+
+  Future<void> setWallpaper(int index) async {
+    wallpaper = index;
+    await _prefs.setInt('wallpaper', index);
+    await _prefs.setInt('wallpaper', index);
+    notifyListeners();
+  }
+
+  Future<void> setEnterToSend(bool value) async {
+    enterToSend = value;
+    await _prefs.setBool('enter_to_send', value);
+    notifyListeners();
+  }
+
+  Future<void> setAutoDownload({
+    AutoDownload? photos,
+    AutoDownload? videos,
+  }) async {
+    if (photos != null) {
+      this.photos = photos;
+      await _prefs.setString('auto_photos', photos.name);
+    }
+    if (videos != null) {
+      this.videos = videos;
+      await _prefs.setString('auto_videos', videos.name);
+    }
+    notifyListeners();
+  }
+
+  Future<void> setReadReceipts(bool value) async {
+    readReceipts = value;
+    await _prefs.setBool('read_receipts_$_uid', value);
+    notifyListeners();
+  }
+
+  Future<void> setShowLastSeen(bool value) async {
+    showLastSeen = value;
+    await _prefs.setBool('show_last_seen_$_uid', value);
+    notifyListeners();
+    // Hidden: stop advertising presence at all.
+    await _mirror({
+      'hideLastSeen': !value,
+      if (!value) 'online': false,
+      if (!value) 'lastSeen': FieldValue.delete(),
+    });
+  }
+
+  Future<void> setPhotoAudience(Audience value) async {
+    photoAudience = value;
+    await _prefs.setString('photo_audience_$_uid', value.name);
+    notifyListeners();
+    await _mirror({'photoVisibility': value.name});
+  }
+
+  Future<void> _saveSet(String name, Set<String> values) =>
+      _prefs.setStringList('${name}_$_uid', values.toList());
+
+  /// Returns false if the pin limit is reached.
+  Future<bool> togglePinned(String convId) async {
+    if (!pinned.remove(convId)) {
+      if (pinned.length >= maxPinned) return false;
+      pinned.add(convId);
+    }
+    await _saveSet('pinned', pinned);
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> setArchived(String convId, bool value) async {
+    value ? archived.add(convId) : archived.remove(convId);
+    if (value) pinned.remove(convId);
+    await _saveSet('archived', archived);
+    await _saveSet('pinned', pinned);
+    notifyListeners();
+  }
+
+  Future<void> setCloseFriends(Set<String> uids) async {
+    closeFriends = {...uids};
+    await _saveSet('closeFriends', closeFriends);
+    notifyListeners();
+  }
+
+  Future<void> setStoriesMuted(String uid, bool muted) async {
+    muted ? mutedStories.add(uid) : mutedStories.remove(uid);
+    await _saveSet('mutedStories', mutedStories);
+    notifyListeners();
+  }
+
+  Future<void> setFavourite(String convId, bool value) async {
+    value ? favourites.add(convId) : favourites.remove(convId);
+    await _saveSet('favourites', favourites);
+    notifyListeners();
+  }
+
+  Future<void> setMuted(String convId, bool value) async {
+    value ? muted.add(convId) : muted.remove(convId);
+    await _saveSet('muted', muted);
+    notifyListeners();
+    // The server skips pushes for muted chats (this also covers iOS, where
+    // the app cannot silence a push itself).
+    await _mirror({
+      'muted': value
+          ? FieldValue.arrayUnion([convId])
+          : FieldValue.arrayRemove([convId]),
+    });
+  }
+
+  /// Hides (or shows again) this user's online status from [otherUid].
+  Future<void> setHideOnlineFrom(String otherUid, bool value) async {
+    value ? hideOnlineFrom.add(otherUid) : hideOnlineFrom.remove(otherUid);
+    await _saveSet('hideOnlineFrom', hideOnlineFrom);
+    notifyListeners();
+    await _mirror({
+      'hideOnlineFrom': value
+          ? FieldValue.arrayUnion([otherUid])
+          : FieldValue.arrayRemove([otherUid]),
+    });
+  }
+
+  Future<void> setBlocked(String otherUid, bool value) async {
+    value ? blocked.add(otherUid) : blocked.remove(otherUid);
+    await _saveSet('blocked', blocked);
+    notifyListeners();
+    await _mirror({
+      'blocked': value
+          ? FieldValue.arrayUnion([otherUid])
+          : FieldValue.arrayRemove([otherUid]),
+    });
+  }
+
+  /// Pulls the mirrored lists back down (new phone / reinstall).
+  Future<void> syncFromProfile() async {
+    if (_uid.isEmpty) return;
+    try {
+      final data = (await _profile.get()).data();
+      if (data == null) return;
+      blocked = Set<String>.from(data['blocked'] ?? const []);
+      muted = Set<String>.from(data['muted'] ?? const []);
+      await _saveSet('blocked', blocked);
+      await _saveSet('muted', muted);
+      hideOnlineFrom = Set<String>.from(data['hideOnlineFrom'] ?? const []);
+      await _saveSet('hideOnlineFrom', hideOnlineFrom);
+      if (data['hideLastSeen'] == true) {
+        showLastSeen = false;
+        await _prefs.setBool('show_last_seen_$_uid', false);
+      }
+      if (data['photoVisibility'] == 'friends') {
+        photoAudience = Audience.friends;
+        await _prefs.setString('photo_audience_$_uid', 'friends');
+      }
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> setAppLock(bool value) async {
+    appLock = value;
+    await _prefs.setBool('app_lock', value);
+    notifyListeners();
+  }
+
+  Future<void> setLocked(String convId, bool value) async {
+    value ? locked.add(convId) : locked.remove(convId);
+    if (value) {
+      pinned.remove(convId);
+      await _saveSet('pinned', pinned);
+    }
+    await _saveSet('locked', locked);
+    notifyListeners();
+  }
+
+  // ── Backup of the settings themselves ──────────────────────────────────────
+
+  Map<String, dynamic> exportMap() => {
+    'fontScale': fontScale,
+    'wallpaper': wallpaper,
+    'enterToSend': enterToSend,
+    'photos': photos.name,
+    'videos': videos.name,
+    'readReceipts': readReceipts,
+    'pinned': pinned.toList(),
+    'archived': archived.toList(),
+    'favourites': favourites.toList(),
+    'closeFriends': closeFriends.toList(),
+    'mutedStories': mutedStories.toList(),
+    'muted': muted.toList(),
+    'locked': locked.toList(),
+  };
+
+  Future<void> importMap(Map<String, dynamic> map) async {
+    try {
+      if (map['fontScale'] is num) {
+        await setFontScale((map['fontScale'] as num).toDouble());
+      }
+      if (map['wallpaper'] is int) {
+        await setWallpaper(
+          (map['wallpaper'] as int).clamp(0, wallpapers.length - 1),
+        );
+      }
+      if (map['enterToSend'] is bool) {
+        await setEnterToSend(map['enterToSend'] as bool);
+      }
+      await setAutoDownload(
+        photos: _auto(map['photos'] as String?, photos),
+        videos: _auto(map['videos'] as String?, videos),
+      );
+      if (map['readReceipts'] is bool) {
+        await setReadReceipts(map['readReceipts'] as bool);
+      }
+      pinned = Set<String>.from(map['pinned'] ?? pinned);
+      archived = Set<String>.from(map['archived'] ?? archived);
+      favourites = Set<String>.from(map['favourites'] ?? favourites);
+      closeFriends = Set<String>.from(map['closeFriends'] ?? closeFriends);
+      mutedStories = Set<String>.from(map['mutedStories'] ?? mutedStories);
+      locked = Set<String>.from(map['locked'] ?? locked);
+      await _saveSet('pinned', pinned);
+      await _saveSet('archived', archived);
+      await _saveSet('favourites', favourites);
+      await _saveSet('closeFriends', closeFriends);
+      await _saveSet('mutedStories', mutedStories);
+      await _saveSet('locked', locked);
+      for (final id in List<String>.from(map['muted'] ?? const [])) {
+        if (!muted.contains(id)) await setMuted(id, true);
+      }
+      notifyListeners();
+    } catch (e) {
+      debugPrint('settings restore skipped: $e');
+    }
+  }
+
+  String draftFor(String convId) => drafts[convId] ?? '';
+
+  /// Sets (or with null, resets to the default) the theme of one chat.
+  Future<void> setChatTheme(String convId, int? index) async {
+    index == null ? chatThemes.remove(convId) : chatThemes[convId] = index;
+    await _prefs.setString('chat_themes_$_uid', jsonEncode(chatThemes));
+    notifyListeners();
+  }
+
+  Future<void> setDraft(String convId, String text) async {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) {
+      if (drafts.remove(convId) == null) return;
+    } else {
+      if (drafts[convId] == text) return;
+      drafts[convId] = text;
+    }
+    await _prefs.setString('drafts_$_uid', jsonEncode(drafts));
+    notifyListeners();
+  }
+
+  // ── Auto-download decision ─────────────────────────────────────────────────
+
+  Future<bool> mayAutoDownload({required bool video}) async {
+    final rule = video ? videos : photos;
+    if (rule == AutoDownload.always) return true;
+    if (rule == AutoDownload.never) return false;
+    try {
+      final result = await Connectivity().checkConnectivity();
+      return result.contains(ConnectivityResult.wifi) ||
+          result.contains(ConnectivityResult.ethernet);
+    } catch (_) {
+      return false;
+    }
+  }
+}

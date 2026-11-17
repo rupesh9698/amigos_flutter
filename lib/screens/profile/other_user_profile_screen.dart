@@ -1,3 +1,10 @@
+import '../../widgets/post/highlights_row.dart';
+import '../post/story_viewer_screen.dart';
+import '../../services/story_service.dart';
+import 'package:amigos/l10n/l10n.dart';
+import '../../widgets/common/animations.dart';
+import '../friend/friends_list_screen.dart';
+import '../../services/app_settings.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -9,7 +16,7 @@ import '../../models/friend_request_model.dart';
 import '../../services/firestore_service.dart';
 import '../../widgets/chat/image_preview_dialog.dart';
 import '../../widgets/common/user_list_tile.dart';
-import '../../widgets/post/post_card.dart';
+import '../../widgets/post/story_card.dart';
 
 class OtherUserProfileScreen extends StatefulWidget {
   const OtherUserProfileScreen({super.key});
@@ -40,9 +47,9 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
 
         case FriendStatus.requestSent:
           final confirm = await _showConfirm(
-            title: 'Cancel Request',
+            title: 'Cancel Request'.tr,
             content: 'Cancel your friend request to ${otherUser.name}?',
-            confirmText: 'Cancel',
+            confirmText: 'Cancel'.tr,
           );
           if (confirm == true) {
             await _firestoreService.cancelFriendRequest(
@@ -62,10 +69,10 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
 
         case FriendStatus.friend:
           final confirm = await _showConfirm(
-            title: 'Unfriend',
+            title: 'Unfriend'.tr,
             content:
-                'Remove ${otherUser.name} from your friends? Their posts will no longer appear in your feed.',
-            confirmText: 'Unfriend',
+                'Remove ${otherUser.name} from your friends? Their stories will no longer appear in your feed.',
+            confirmText: 'Unfriend'.tr,
           );
           if (confirm == true) {
             await _firestoreService.unfriend(
@@ -106,7 +113,7 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
+            child: Text('Cancel'.tr),
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
@@ -118,6 +125,101 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
         ],
       ),
     );
+  }
+
+  Future<void> _toggleBlock(UserModel user) async {
+    final settings = AppSettings.instance;
+    final blocked = settings.blocked.contains(user.uid);
+    if (!blocked) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('Block ${user.name}?'),
+          content: const Text(
+            'They will not be able to message or call you. They are not told '
+            'that you blocked them.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text('Cancel'.tr),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text('Block'.tr, style: TextStyle(color: AppColors.error)),
+            ),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
+    await settings.setBlocked(user.uid, !blocked);
+    if (mounted) {
+      setState(() {});
+      showAppSnack(context, blocked ? 'Unblocked'.tr : 'Blocked'.tr);
+    }
+  }
+
+  Future<void> _toggleHideOnline(UserModel user) async {
+    final hide = !AppSettings.instance.hideOnlineFrom.contains(user.uid);
+    await AppSettings.instance.setHideOnlineFrom(user.uid, hide);
+    if (!mounted) return;
+    setState(() {});
+    showAppSnack(
+      context,
+      hide
+          ? '${user.name} ${"won't see when you are online".tr}'
+          : '${user.name} ${'can see when you are online again'.tr}',
+    );
+  }
+
+  Future<void> _report(UserModel user) async {
+    final reasons = [
+      'Spam',
+      'Harassment or bullying'.tr,
+      'Fake account'.tr,
+      'Inappropriate content'.tr,
+      'Something else'.tr,
+    ];
+    final reason = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text(
+                'Report ${user.name}',
+                style: const TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 18,
+                ),
+              ),
+              subtitle: Text('Why are you reporting this account?'.tr),
+            ),
+            for (final r in reasons)
+              ListTile(title: Text(r), onTap: () => Navigator.pop(ctx, r)),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (reason == null) return;
+    try {
+      await _firestoreService.reportUser(
+        reporterId: _currentUid,
+        reportedId: user.uid,
+        reason: reason,
+      );
+      if (mounted) {
+        showAppSnack(context, 'Thanks, we will review it'.tr, success: true);
+      }
+    } catch (_) {
+      if (mounted) {
+        showAppSnack(context, 'Could not send the report'.tr, error: true);
+      }
+    }
   }
 
   @override
@@ -132,15 +234,15 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
         Navigator.pop(context);
       });
       return Scaffold(
-        appBar: AppBar(title: const Text('Profile')),
+        appBar: AppBar(title: Text('Profile'.tr)),
         body: const Center(child: CircularProgressIndicator()),
       );
     }
 
     if (otherUid == null) {
       return Scaffold(
-        appBar: AppBar(title: const Text('Profile')),
-        body: const Center(child: Text('User not found.')),
+        appBar: AppBar(title: Text('Profile'.tr)),
+        body: Center(child: Text('User not found.'.tr)),
       );
     }
 
@@ -151,13 +253,43 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
 
         if (user == null) {
           return Scaffold(
-            appBar: AppBar(title: const Text('Profile')),
+            appBar: AppBar(title: Text('Profile'.tr)),
             body: const Center(child: CircularProgressIndicator()),
           );
         }
 
         return Scaffold(
-          appBar: AppBar(title: Text(user.name)),
+          appBar: AppBar(
+            title: Text(user.name),
+            actions: [
+              PopupMenuButton<String>(
+                onSelected: (value) => switch (value) {
+                  'block' => _toggleBlock(user),
+                  'online' => _toggleHideOnline(user),
+                  _ => _report(user),
+                },
+                itemBuilder: (_) => [
+                  PopupMenuItem(
+                    value: 'online',
+                    child: Text(
+                      AppSettings.instance.hideOnlineFrom.contains(user.uid)
+                          ? 'Show my online status'.tr
+                          : 'Hide my online status'.tr,
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'block',
+                    child: Text(
+                      AppSettings.instance.blocked.contains(user.uid)
+                          ? 'Unblock'.tr
+                          : 'Block'.tr,
+                    ),
+                  ),
+                  PopupMenuItem(value: 'report', child: Text('Report'.tr)),
+                ],
+              ),
+            ],
+          ),
           backgroundColor: AppColors.background,
           body: StreamBuilder<List<String>>(
             stream: _firestoreService.streamFriendIds(_currentUid),
@@ -173,7 +305,7 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
                   final otherFriendsCount = friendsCountSnap.data ?? 0;
                   return StreamBuilder<List<PostModel>>(
                     stream: isFriend
-                        ? _firestoreService.streamUserPosts(otherUid)
+                        ? StoryService.instance.ofUser(otherUid)
                         : Stream.value([]),
                     builder: (context, postsSnap) {
                       final posts = postsSnap.data ?? [];
@@ -236,8 +368,8 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
                                             .withValues(alpha: 0.5),
                                       ),
                                       const SizedBox(height: 12),
-                                      const Text(
-                                        'Add as friend to see posts',
+                                      Text(
+                                        'Add as friend to see stories'.tr,
                                         style: TextStyle(
                                           fontSize: 15,
                                           color: AppColors.textSecondary,
@@ -260,8 +392,8 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
                                       ),
                                       const SizedBox(height: 12),
                                       Text(
-                                        '${user.name} has no posts yet.',
-                                        style: const TextStyle(
+                                        '${user.name} has no stories yet.',
+                                        style: TextStyle(
                                           color: AppColors.textSecondary,
                                         ),
                                       ),
@@ -269,11 +401,14 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
                                   ),
                                 )
                               else ...[
-                                const SliverToBoxAdapter(
+                                SliverToBoxAdapter(
+                                  child: HighlightsRow(uid: otherUid),
+                                ),
+                                SliverToBoxAdapter(
                                   child: Padding(
                                     padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
                                     child: Text(
-                                      'Posts',
+                                      'Stories'.tr,
                                       style: TextStyle(
                                         fontSize: 16,
                                         fontWeight: FontWeight.w700,
@@ -288,28 +423,18 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
                                     index,
                                   ) {
                                     final post = posts[index];
-                                    return PostCard(
+                                    return StoryCard(
+                                      key: ValueKey(post.id),
                                       post: post,
                                       author: user,
                                       currentUid: _currentUid,
-                                      onLikeTap: () =>
-                                          _firestoreService.toggleLike(
-                                            postId: post.id,
-                                            userId: _currentUid,
-                                            isLiked: post.isLikedBy(
-                                              _currentUid,
+                                      onOpen: () =>
+                                          StoryViewerScreen.open(context, [
+                                            StoryGroup(
+                                              otherUid,
+                                              posts.reversed.toList(),
                                             ),
-                                          ),
-                                      onCommentTap: () => Navigator.pushNamed(
-                                        context,
-                                        AppRoutes.postDetails,
-                                        arguments: post.id,
-                                      ),
-                                      onLikeCountTap: () => Navigator.pushNamed(
-                                        context,
-                                        AppRoutes.postLikedBy,
-                                        arguments: post.id,
-                                      ),
+                                          ], story: posts.length - 1 - index),
                                     );
                                   }, childCount: posts.length),
                                 ),
@@ -355,7 +480,7 @@ class _OtherUserHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      color: Colors.white,
+      color: AppColors.surface,
       padding: const EdgeInsets.all(20),
       child: Column(
         children: [
@@ -367,17 +492,18 @@ class _OtherUserHeader extends StatelessWidget {
               GestureDetector(
                 onTap: user.profilePic.isNotEmpty
                     ? () => Navigator.of(context).push(
-                  PageRouteBuilder(
-                    opaque: true,
-                    barrierColor: Colors.black,
-                    pageBuilder: (_, _, _) => ImagePreviewDialog(
-                      imageUrl: user.profilePic,
-                      isGif: false,
-                    ),
-                    transitionsBuilder: (_, animation, _, child) =>
-                        FadeTransition(opacity: animation, child: child),
-                  ),
-                )
+                        PageRouteBuilder(
+                          opaque: true,
+                          barrierColor: Colors.black,
+                          pageBuilder: (_, _, _) => ImagePreviewDialog(
+                            imageUrl: user.profilePic,
+                            isGif: false,
+                            protected: true,
+                          ),
+                          transitionsBuilder: (_, animation, _, child) =>
+                              FadeTransition(opacity: animation, child: child),
+                        ),
+                      )
                     : null,
                 child: CircleAvatar(
                   radius: 48,
@@ -387,13 +513,15 @@ class _OtherUserHeader extends StatelessWidget {
                       : null,
                   child: user.profilePic.isEmpty
                       ? Text(
-                    user.name.isNotEmpty ? user.name[0].toUpperCase() : '?',
-                    style: const TextStyle(
-                      fontSize: 36,
-                      fontWeight: FontWeight.bold,
-                      color: AppColors.primary,
-                    ),
-                  )
+                          user.name.isNotEmpty
+                              ? user.name[0].toUpperCase()
+                              : '?',
+                          style: const TextStyle(
+                            fontSize: 36,
+                            fontWeight: FontWeight.bold,
+                            color: AppColors.primary,
+                          ),
+                        )
                       : null,
                 ),
               ),
@@ -414,7 +542,7 @@ class _OtherUserHeader extends StatelessWidget {
           // ── Name ──────────────────────────────────────────────────────────
           Text(
             user.name,
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 20,
               fontWeight: FontWeight.bold,
               color: AppColors.textPrimary,
@@ -424,7 +552,7 @@ class _OtherUserHeader extends StatelessWidget {
           const SizedBox(height: 4),
 
           Text(
-            user.online ? 'Online' : 'Offline',
+            user.online ? 'Online'.tr : 'Offline'.tr,
             style: TextStyle(
               fontSize: 13,
               color: user.online ? AppColors.online : AppColors.textSecondary,
@@ -435,23 +563,9 @@ class _OtherUserHeader extends StatelessWidget {
           const SizedBox(height: 4),
 
           Text(
-            user.email,
-            style: const TextStyle(
-              fontSize: 14,
-              color: AppColors.textSecondary,
-            ),
+            user.handle,
+            style: TextStyle(fontSize: 14, color: AppColors.textSecondary),
           ),
-
-          if (isFriend && user.phone.isNotEmpty) ...[
-            const SizedBox(height: 2),
-            Text(
-              user.phone,
-              style: const TextStyle(
-                fontSize: 14,
-                color: AppColors.textSecondary,
-              ),
-            ),
-          ],
 
           const SizedBox(height: 12),
 
@@ -460,9 +574,23 @@ class _OtherUserHeader extends StatelessWidget {
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                _buildStatBadge(postCount, 'Posts'),
+                _buildStatBadge(postCount, 'Stories'.tr),
                 const SizedBox(width: 16),
-                _buildStatBadge(friendsCount, 'Friends'),
+                // A friend's friends are visible; a stranger's are not.
+                GestureDetector(
+                  onTap: !isFriend
+                      ? null
+                      : () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => FriendsListScreen(
+                              userId: user.uid,
+                              title: "${user.name}'s friends",
+                            ),
+                          ),
+                        ),
+                  child: _buildStatBadge(friendsCount, 'Friends'.tr),
+                ),
               ],
             ),
 
@@ -481,7 +609,7 @@ class _OtherUserHeader extends StatelessWidget {
                   child: ElevatedButton.icon(
                     onPressed: onMessageTap,
                     icon: const Icon(Icons.chat_bubble_outline, size: 18),
-                    label: const Text('Message'),
+                    label: Text('Message'.tr),
                     style: ElevatedButton.styleFrom(
                       minimumSize: const Size(0, 48),
                       shape: RoundedRectangleBorder(
@@ -517,10 +645,7 @@ class _OtherUserHeader extends StatelessWidget {
           ),
           Text(
             label,
-            style: const TextStyle(
-              fontSize: 12,
-              color: AppColors.textSecondary,
-            ),
+            style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
           ),
         ],
       ),
@@ -550,7 +675,7 @@ class _OtherUserHeader extends StatelessWidget {
         return OutlinedButton.icon(
           onPressed: onFriendAction,
           icon: const Icon(Icons.person_remove_outlined, size: 18),
-          label: const Text('Unfriend'),
+          label: Text('Unfriend'.tr),
           style: OutlinedButton.styleFrom(
             minimumSize: const Size(0, 48),
             foregroundColor: AppColors.error,
@@ -565,11 +690,11 @@ class _OtherUserHeader extends StatelessWidget {
         return OutlinedButton.icon(
           onPressed: onFriendAction,
           icon: const Icon(Icons.schedule, size: 18),
-          label: const Text('Requested'),
+          label: Text('Requested'.tr),
           style: OutlinedButton.styleFrom(
             minimumSize: const Size(0, 48),
             foregroundColor: AppColors.textSecondary,
-            side: const BorderSide(color: AppColors.divider),
+            side: BorderSide(color: AppColors.divider),
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(10),
             ),
@@ -580,7 +705,7 @@ class _OtherUserHeader extends StatelessWidget {
         return ElevatedButton.icon(
           onPressed: onFriendAction,
           icon: const Icon(Icons.person_add, size: 18),
-          label: const Text('Accept Request'),
+          label: Text('Accept Request'.tr),
           style: ElevatedButton.styleFrom(
             minimumSize: const Size(0, 48),
             backgroundColor: AppColors.online,
@@ -594,7 +719,7 @@ class _OtherUserHeader extends StatelessWidget {
         return ElevatedButton.icon(
           onPressed: onFriendAction,
           icon: const Icon(Icons.person_add_outlined, size: 18),
-          label: const Text('Add Friend'),
+          label: Text('Add Friend'.tr),
           style: ElevatedButton.styleFrom(
             minimumSize: const Size(0, 48),
             shape: RoundedRectangleBorder(

@@ -1,0 +1,25 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- To see which installed apps can open a received document. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="*/*" />
+        </intent>
+    </queries>
+
+    <application>
+        <!-- Shares single files with other apps: a photo shown inside a
+             chat notification, or a document opened in another app. Only
+             the app's own media / cache / files folders are reachable, and
+             each file only with a one-off read grant. -->
+        <provider
+            android:name="com.chat.amigos.nativehelpers.NotificationFileProvider"
+            android:authorities="${applicationId}.amigos.notification"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/amigos_notification_paths" />
+        </provider>
+    </application>
+</manifest>

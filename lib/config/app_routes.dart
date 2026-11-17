@@ -17,4 +17,9 @@ class AppRoutes {
   static const String notification = '/notification';
   static const String starredMessages = '/starred-messages';
   static const String addStory = '/add-story';
+  static const String chatBackup = '/chat-backup';
+  static const String settings = '/settings';
+  static const String archived = '/archived';
+  static const String lockedChats = '/locked-chats';
+  static const String globalSearch = '/search';
 }

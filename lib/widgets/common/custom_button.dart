@@ -34,17 +34,17 @@ class CustomButton extends StatelessWidget {
         ),
         child: isLoading
             ? SpinKitThreeBounce(
-          color: backgroundColor ?? AppColors.primary,
-          size: 20,
-        )
+                color: backgroundColor ?? AppColors.primary,
+                size: 20,
+              )
             : Text(
-          text,
-          style: TextStyle(
-            fontSize: 16,
-            fontWeight: FontWeight.w600,
-            color: backgroundColor ?? AppColors.primary,
-          ),
-        ),
+                text,
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: backgroundColor ?? AppColors.primary,
+                ),
+              ),
       );
     }
 
@@ -54,19 +54,14 @@ class CustomButton extends StatelessWidget {
         backgroundColor: backgroundColor ?? AppColors.primary,
         foregroundColor: textColor ?? Colors.white,
         minimumSize: const Size(double.infinity, 52),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       ),
       child: isLoading
           ? const SpinKitThreeBounce(color: Colors.white, size: 20)
           : Text(
-        text,
-        style: const TextStyle(
-          fontSize: 16,
-          fontWeight: FontWeight.w600,
-        ),
-      ),
+              text,
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
     );
   }
 }

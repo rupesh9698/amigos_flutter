@@ -1,3 +1,5 @@
+import 'package:amigos/l10n/l10n.dart';
+import '../../widgets/common/animations.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -39,7 +41,7 @@ class _NotificationScreenState extends State<NotificationScreen> {
         return Icons.people;
       case 'message':
         return Icons.message;
-      case 'newPost':
+      case 'newStory':
         return Icons.photo;
       case 'groupMessage':
         return Icons.group;
@@ -62,7 +64,7 @@ class _NotificationScreenState extends State<NotificationScreen> {
         return AppColors.online;
       case 'message':
         return AppColors.primary;
-      case 'newPost':
+      case 'newStory':
         return Colors.orange;
       case 'groupMessage':
         return Colors.teal;
@@ -102,7 +104,7 @@ class _NotificationScreenState extends State<NotificationScreen> {
           arguments: notif.fromUserId,
         );
         break;
-      case 'newPost':
+      case 'newStory':
         Navigator.pushNamed(
           context,
           AppRoutes.otherUserProfile,
@@ -125,7 +127,7 @@ class _NotificationScreenState extends State<NotificationScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: AppColors.background,
-      appBar: AppBar(title: const Text('Notifications')),
+      appBar: AppBar(title: Text('Notifications'.tr)),
       body: StreamBuilder<List<NotificationModel>>(
         stream: _firestoreService.streamNotifications(_currentUid),
         builder: (context, snapshot) {
@@ -146,8 +148,8 @@ class _NotificationScreenState extends State<NotificationScreen> {
                     color: AppColors.textSecondary.withValues(alpha: 0.4),
                   ),
                   const SizedBox(height: 16),
-                  const Text(
-                    'No Notifications Yet',
+                  Text(
+                    'No Notifications Yet'.tr,
                     style: TextStyle(
                       fontSize: 18,
                       fontWeight: FontWeight.w600,
@@ -155,8 +157,8 @@ class _NotificationScreenState extends State<NotificationScreen> {
                     ),
                   ),
                   const SizedBox(height: 8),
-                  const Text(
-                    'Activity from friends will appear here.',
+                  Text(
+                    'Activity from friends will appear here.'.tr,
                     style: TextStyle(color: AppColors.textSecondary),
                   ),
                 ],
@@ -170,129 +172,133 @@ class _NotificationScreenState extends State<NotificationScreen> {
             itemBuilder: (context, index) {
               final notif = notifications[index];
 
-              return FutureBuilder<UserModel?>(
-                future: _getUser(notif.fromUserId),
-                builder: (context, userSnap) {
-                  final user = userSnap.data;
+              return FadeSlideIn(
+                key: ValueKey(notif.id),
+                index: index,
+                child: FutureBuilder<UserModel?>(
+                  future: _getUser(notif.fromUserId),
+                  builder: (context, userSnap) {
+                    final user = userSnap.data;
 
-                  return InkWell(
-                    onTap: () => _handleNotificationTap(context, notif),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 300),
-                      color: notif.read
-                          ? Colors.white
-                          : AppColors.primary.withValues(alpha: 0.05),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 12,
-                      ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          // Avatar with notification icon badge
-                          Stack(
-                            children: [
-                              CircleAvatar(
-                                radius: 24,
-                                backgroundColor: AppColors.primary.withValues(
-                                  alpha: 0.15,
-                                ),
-                                backgroundImage:
-                                    (user?.profilePic.isNotEmpty ?? false)
-                                    ? CachedNetworkImageProvider(
-                                        user!.profilePic,
-                                      )
-                                    : null,
-                                child: (user?.profilePic.isEmpty ?? true)
-                                    ? Text(
-                                        user?.name.isNotEmpty == true
-                                            ? user!.name[0].toUpperCase()
-                                            : '?',
-                                        style: const TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                          color: AppColors.primary,
-                                        ),
-                                      )
-                                    : null,
-                              ),
-                              Positioned(
-                                bottom: 0,
-                                right: 0,
-                                child: Container(
-                                  padding: const EdgeInsets.all(3),
-                                  decoration: BoxDecoration(
-                                    color: _colorForType(notif.type),
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                      color: Colors.white,
-                                      width: 1.5,
-                                    ),
-                                  ),
-                                  child: Icon(
-                                    _iconForType(notif.type),
-                                    color: Colors.white,
-                                    size: 10,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-
-                          const SizedBox(width: 12),
-
-                          // Content
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                    return InkWell(
+                      onTap: () => _handleNotificationTap(context, notif),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 300),
+                        color: notif.read
+                            ? AppColors.surface
+                            : AppColors.primary.withValues(alpha: 0.05),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 12,
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            // Avatar with notification icon badge
+                            Stack(
                               children: [
-                                RichText(
-                                  text: TextSpan(
-                                    children: [
-                                      TextSpan(
-                                        text: '${user?.name ?? 'Someone'} ',
-                                        style: const TextStyle(
-                                          fontWeight: FontWeight.w600,
-                                          fontSize: 14,
-                                          color: AppColors.textPrimary,
-                                        ),
-                                      ),
-                                      TextSpan(
-                                        text: notif.message,
-                                        style: const TextStyle(
-                                          fontSize: 14,
-                                          color: AppColors.textPrimary,
-                                        ),
-                                      ),
-                                    ],
+                                CircleAvatar(
+                                  radius: 24,
+                                  backgroundColor: AppColors.primary.withValues(
+                                    alpha: 0.15,
                                   ),
+                                  backgroundImage:
+                                      (user?.profilePic.isNotEmpty ?? false)
+                                      ? CachedNetworkImageProvider(
+                                          user!.profilePic,
+                                        )
+                                      : null,
+                                  child: (user?.profilePic.isEmpty ?? true)
+                                      ? Text(
+                                          user?.name.isNotEmpty == true
+                                              ? user!.name[0].toUpperCase()
+                                              : '?',
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                            color: AppColors.primary,
+                                          ),
+                                        )
+                                      : null,
                                 ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  _formatTime(notif.createdAt),
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    color: AppColors.textSecondary,
+                                Positioned(
+                                  bottom: 0,
+                                  right: 0,
+                                  child: Container(
+                                    padding: const EdgeInsets.all(3),
+                                    decoration: BoxDecoration(
+                                      color: _colorForType(notif.type),
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: Colors.white,
+                                        width: 1.5,
+                                      ),
+                                    ),
+                                    child: Icon(
+                                      _iconForType(notif.type),
+                                      color: Colors.white,
+                                      size: 10,
+                                    ),
                                   ),
                                 ),
                               ],
                             ),
-                          ),
 
-                          // Unread dot
-                          if (!notif.read)
-                            Container(
-                              width: 8,
-                              height: 8,
-                              decoration: const BoxDecoration(
-                                color: AppColors.primary,
-                                shape: BoxShape.circle,
+                            const SizedBox(width: 12),
+
+                            // Content
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  RichText(
+                                    text: TextSpan(
+                                      children: [
+                                        TextSpan(
+                                          text: '${user?.name ?? 'Someone'} ',
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.w600,
+                                            fontSize: 14,
+                                            color: AppColors.textPrimary,
+                                          ),
+                                        ),
+                                        TextSpan(
+                                          text: notif.message,
+                                          style: TextStyle(
+                                            fontSize: 14,
+                                            color: AppColors.textPrimary,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    _formatTime(notif.createdAt),
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: AppColors.textSecondary,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
-                        ],
+
+                            // Unread dot
+                            if (!notif.read)
+                              Container(
+                                width: 8,
+                                height: 8,
+                                decoration: const BoxDecoration(
+                                  color: AppColors.primary,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
-                    ),
-                  );
-                },
+                    );
+                  },
+                ),
               );
             },
           );
@@ -304,7 +310,7 @@ class _NotificationScreenState extends State<NotificationScreen> {
   String _formatTime(DateTime dateTime) {
     final now = DateTime.now();
     final diff = now.difference(dateTime);
-    if (diff.inSeconds < 60) return 'Just now';
+    if (diff.inSeconds < 60) return 'Just now'.tr;
     if (diff.inMinutes < 60) return '${diff.inMinutes}m ago';
     if (diff.inHours < 24) return '${diff.inHours}h ago';
     if (diff.inDays < 7) return '${diff.inDays}d ago';

@@ -15,6 +15,9 @@ public class CallForegroundService extends Service {
 
     public static final String ACTION_START = "START_CALL";
     public static final String ACTION_STOP = "STOP_CALL";
+    /** Screen sharing started: Android needs the mediaProjection type too. */
+    public static final String ACTION_SCREEN_ON = "SCREEN_SHARE_ON";
+    public static final String ACTION_SCREEN_OFF = "SCREEN_SHARE_OFF";
     private static final String CHANNEL_ID = "call_foreground_channel";
     private static final int NOTIF_ID = 88888;
 
@@ -23,21 +26,27 @@ public class CallForegroundService extends Service {
         if (intent == null)
             return START_NOT_STICKY;
 
-        if (ACTION_START.equals(intent.getAction())) {
+        String action = intent.getAction();
+        boolean screen = ACTION_SCREEN_ON.equals(action);
+        if (ACTION_START.equals(action) || screen || ACTION_SCREEN_OFF.equals(action)) {
             createChannelIfNeeded();
             Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
-                    .setContentTitle("Call in progress").setContentText("Tap to return to call")
+                    .setContentTitle(screen ? "Sharing your screen" : "Call in progress")
+                    .setContentText("Tap to return to call")
                     .setSmallIcon(R.mipmap.ic_launcher).setOngoing(true).setPriority(NotificationCompat.PRIORITY_HIGH)
                     .build();
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID, notification,
-                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE |
-                                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                int types = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                if (screen) {
+                    // Only allowed once the user has agreed to the capture prompt.
+                    types |= android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+                }
+                startForeground(NOTIF_ID, notification, types);
             } else {
                 startForeground(NOTIF_ID, notification);
             }
-        } else if (ACTION_STOP.equals(intent.getAction())) {
+        } else if (ACTION_STOP.equals(action)) {
             stopForeground(true);
             stopSelf();
         }

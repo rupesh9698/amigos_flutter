@@ -1,336 +1,954 @@
+import 'upload_overlay.dart';
+import '../../config/app_routes.dart';
+import 'package:amigos/l10n/l10n.dart';
+import 'attachment_bubbles.dart';
+import 'dart:io';
+
 import 'package:amigos/config/cache_config.dart';
 import 'package:amigos/widgets/chat/image_preview_dialog.dart';
-import 'package:flutter/material.dart';
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:url_launcher/url_launcher.dart';
+
 import '../../config/app_colors.dart';
 import '../../models/message_model.dart';
-import '../../services/encryption_service.dart';
 import '../../screens/call/video_player_screen.dart';
+import '../../services/app_settings.dart';
+import '../../services/chat_repository.dart';
+import '../../services/deep_links.dart';
+import '../../services/user_cache.dart';
+import '../common/animations.dart';
+import '../post/story_card.dart' show storyFont;
 
+/// One chat bubble. Content is already plain text (it comes from the
+/// on-device store), so building a bubble does no crypto work at all.
 class MessageBubble extends StatelessWidget {
   final MessageModel message;
   final bool isSent; // true = current user sent this
-  final String chatKey; // AES key for decryption
   final BuildContext bubbleContext;
-  final bool showTime; // show timestamp below bubble
   final bool showSenderName;
   final String? senderName;
-  final bool isStarred;
-  final String? thumbnailUrl;
+
+  /// Tick state for my own messages (computed from receipts by the screen).
+  final MessageStatus status;
+
+  /// Whether this bubble is the last of a run from the same sender (gets the
+  /// little tail corner).
+  final bool isLastInGroup;
+  final VoidCallback? onReplyTap;
+  final VoidCallback? onRetry;
+
+  /// My own username, so "@me" can be highlighted.
+  final String myUsername;
+
+  /// My uid (to show which reaction is mine).
+  final String myUid;
+
+  /// Tapping a reaction chip (toggles that emoji for me).
+  final ValueChanged<String>? onReactionTap;
+
+  /// Voting in a poll (the full list of chosen option indexes).
+  final ValueChanged<List<int>>? onVote;
+
+  /// Opens a view-once photo / video (receiver only).
+  final VoidCallback? onOpenViewOnce;
+
+  /// Photos sent together: shown as one grid (oldest first). The bubble's
+  /// own [message] is the newest of them.
+  final List<MessageModel>? album;
+  final ValueChanged<MessageModel>? onAlbumTap;
+
+  /// Opens a photo / video in the chat's swipeable viewer.
+  final ValueChanged<MessageModel>? onOpenMedia;
+
+  /// Colour of this user's bubbles (the chat's theme), else the brand one.
+  final Gradient? sentGradient;
+
+  /// Colour of the other person's bubbles (the chat's theme).
+  final Color? receivedColor;
 
   const MessageBubble({
     super.key,
     required this.message,
     required this.isSent,
-    required this.chatKey,
+    this.sentGradient,
+    this.receivedColor,
     required this.bubbleContext,
-    this.showTime = false,
     this.showSenderName = false,
     this.senderName,
-    this.isStarred = false,
-    this.thumbnailUrl,
+    this.status = MessageStatus.sent,
+    this.isLastInGroup = true,
+    this.onReplyTap,
+    this.onRetry,
+    this.myUsername = '',
+    this.myUid = '',
+    this.onReactionTap,
+    this.onVote,
+    this.onOpenViewOnce,
+    this.album,
+    this.onAlbumTap,
+    this.onOpenMedia,
   });
+
+  static final DateFormat _time = DateFormat('h:mm a');
+  Color get _fg => isSent ? Colors.white : AppColors.textPrimary;
+  Color get _meta =>
+      isSent ? Colors.white.withValues(alpha: 0.75) : AppColors.textSecondary;
+
+  BorderRadius get _radius => BorderRadius.only(
+    topLeft: const Radius.circular(18),
+    topRight: const Radius.circular(18),
+    bottomLeft: Radius.circular(isSent || !isLastInGroup ? 18 : 5),
+    bottomRight: Radius.circular(!isSent || !isLastInGroup ? 18 : 5),
+  );
+
+  /// Upload ring / retry over voice notes and documents being sent.
+  Widget _withUpload(Widget card) {
+    if (!isSent || message.isDeleted) return card;
+    return Stack(
+      children: [
+        card,
+        Positioned.fill(
+          child: UploadOverlay(
+            messageId: message.id,
+            failed: status == MessageStatus.failed,
+            onRetry: onRetry,
+            compact: true,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// "Liked your story" reads differently for the two sides of the chat.
+  String? get _storyLikeText {
+    final story = message.extra['story'];
+    if (story is! Map || story['like'] != true) return null;
+    return isSent
+        ? '❤️ ${'You liked their story'.tr}'
+        : '❤️ ${'Liked your story'.tr}';
+  }
 
   @override
   Widget build(BuildContext context) {
+    final maxWidth = MediaQuery.sizeOf(context).width * 0.78;
+    final viewOnce = message.extra['vo'] == true && !message.isDeleted;
+    final isMediaOnly = message.isMedia && !message.isDeleted && !viewOnce;
+
     return Padding(
       padding: EdgeInsets.only(
-        top: 2,
-        bottom: showTime ? 0 : 2,
-        left: isSent ? 60 : 12,
-        right: isSent ? 12 : 60,
+        top: 1.5,
+        bottom: isLastInGroup ? 6 : 1.5,
+        left: 10,
+        right: 10,
       ),
-      child: Column(
-        crossAxisAlignment: isSent
-            ? CrossAxisAlignment.end
-            : CrossAxisAlignment.start,
-        children: [
-          // ── Bubble ────────────────────────────────────────────────────────
-          Container(
-            decoration: BoxDecoration(
-              color: isSent
-                  ? AppColors.chatBubbleSent
-                  : AppColors.chatBubbleReceived,
-              borderRadius: BorderRadius.only(
-                topLeft: const Radius.circular(16),
-                topRight: const Radius.circular(16),
-                bottomLeft: Radius.circular(isSent ? 16 : 4),
-                bottomRight: Radius.circular(isSent ? 4 : 16),
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.06),
-                  blurRadius: 4,
-                  offset: const Offset(0, 2),
+      // Align takes the full row width itself, so the side never depends on
+      // what the list happens to wrap this bubble in.
+      child: Align(
+        alignment: isSent ? Alignment.centerRight : Alignment.centerLeft,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: isSent
+              ? CrossAxisAlignment.end
+              : CrossAxisAlignment.start,
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxWidth),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  // Stickers float on the chat, without a bubble.
+                  color: _bare
+                      ? Colors.transparent
+                      : isSent
+                      ? null
+                      : (receivedColor ?? AppColors.chatBubbleReceived),
+                  gradient: isSent && !_bare
+                      ? (sentGradient ?? AppColors.brandGradient)
+                      : null,
+                  borderRadius: _radius,
+                  boxShadow: _bare
+                      ? null
+                      : [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.05),
+                            blurRadius: 3,
+                            offset: const Offset(0, 1),
+                          ),
+                        ],
                 ),
+                child: ClipRRect(
+                  borderRadius: _radius,
+                  child: viewOnce
+                      ? _viewOnce()
+                      : album != null && album!.length > 1
+                      ? _albumGrid(context)
+                      : isMediaOnly
+                      ? _buildMedia(context)
+                      : _isAttachment
+                      ? _withUpload(
+                          AttachmentBody(
+                            message: message,
+                            isSent: isSent,
+                            footer: _footer(),
+                            myUid: myUid,
+                            senderLabel: showSenderName ? _senderLabel() : null,
+                            onVote: onVote,
+                          ),
+                        )
+                      : _buildText(),
+                ),
+              ),
+            ),
+            if (message.reactions.isNotEmpty && !message.isDeleted)
+              _reactionChips(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Emoji reactions, grouped: "❤️ 2  👍".
+  Widget _reactionChips() {
+    final counts = <String, int>{};
+    for (final emoji in message.reactions.values) {
+      counts[emoji] = (counts[emoji] ?? 0) + 1;
+    }
+    final mine = message.reactions[myUid];
+    return Padding(
+      padding: const EdgeInsets.only(top: 3),
+      child: Wrap(
+        spacing: 5,
+        runSpacing: 4,
+        children: [
+          for (final entry in counts.entries)
+            GestureDetector(
+              onTap: onReactionTap == null
+                  ? null
+                  : () => onReactionTap!(entry.key),
+              child: PopSwitcher(
+                child: Container(
+                  key: ValueKey('${entry.key}${entry.value}'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: entry.key == mine
+                        ? AppColors.surfaceTint
+                        : AppColors.surface,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: entry.key == mine
+                          ? AppColors.primary
+                          : AppColors.divider,
+                    ),
+                  ),
+                  child: Text(
+                    entry.value > 1 ? '${entry.key} ${entry.value}' : entry.key,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: AppColors.textPrimary,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Voice message, document, location, contact or poll.
+  bool get _isAttachment =>
+      !message.isDeleted &&
+      (message.type == MessageType.audio ||
+          message.type == MessageType.file ||
+          message.type == MessageType.location ||
+          message.type == MessageType.contact ||
+          message.type == MessageType.poll);
+
+  // ── Footer: star · time · ticks ────────────────────────────────────────────
+  /// "Photo · View once": never shows a preview, opens one time only.
+  Widget _viewOnce() {
+    final opened = message.extra['opened'] == true;
+    final isVideo = message.type == MessageType.video;
+    final label = opened
+        ? 'Opened'.tr
+        : isVideo
+        ? 'Video'.tr
+        : 'Photo'.tr;
+    return InkWell(
+      onTap: !isSent && !opened ? onOpenViewOnce : null,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 10, 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (showSenderName) _senderLabel(),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  opened
+                      ? Icons.radio_button_unchecked_rounded
+                      : Icons.looks_one_outlined,
+                  color: _fg,
+                  size: 22,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  label,
+                  style: TextStyle(
+                    color: _fg,
+                    fontSize: 15,
+                    fontWeight: opened ? FontWeight.w400 : FontWeight.w700,
+                    fontStyle: opened ? FontStyle.italic : FontStyle.normal,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                _footer(),
               ],
             ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.only(
-                topLeft: const Radius.circular(16),
-                topRight: const Radius.circular(16),
-                bottomLeft: Radius.circular(isSent ? 16 : 4),
-                bottomRight: Radius.circular(isSent ? 4 : 16),
-              ),
-              child: _buildContent(),
-            ),
-          ),
+          ],
+        ),
+      ),
+    );
+  }
 
-          // ── Timestamp + read receipt ───────────────────────────────────
-          if (isStarred || showTime)
-            Padding(
-              padding: const EdgeInsets.only(top: 2, bottom: 4),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  // Star indicator
-                  if (isStarred)
-                    const Padding(
-                      padding: EdgeInsets.only(right: 4),
-                      child: Icon(Icons.star, size: 11, color: Colors.amber),
+  /// Up to four photos in a 2×2 grid; "+N" on the last one.
+  Widget _albumGrid(BuildContext context) {
+    final items = album!;
+    final shown = items.take(4).toList();
+    const size = 236.0;
+    final tile = (size - 4) / 2;
+    final repo = ChatRepository.instance;
+
+    Widget cell(MessageModel m, int i) {
+      final local = repo.localFilePath(m);
+      if (local == null &&
+          m.isEncryptedMedia &&
+          AppSettings.instance.photos == AutoDownload.always) {
+        repo.downloadMedia(m);
+      }
+      final extra = i == 3 && items.length > 4 ? items.length - 4 : 0;
+      return GestureDetector(
+        onTap: () => onAlbumTap?.call(m),
+        child: SizedBox(
+          width: tile,
+          height: tile,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              local == null
+                  ? GestureDetector(
+                      onTap: () => repo.downloadMedia(m),
+                      child: ColoredBox(
+                        color: isSent
+                            ? Colors.white.withValues(alpha: 0.18)
+                            : AppColors.surfaceTint,
+                        child: Icon(
+                          Icons.download_for_offline_rounded,
+                          color: AppColors.offline,
+                        ),
+                      ),
+                    )
+                  : Image.file(
+                      File(local),
+                      fit: BoxFit.cover,
+                      cacheWidth: 400,
+                      gaplessPlayback: true,
                     ),
-                  if (showTime)
-                    Text(
-                      DateFormat('h:mm a').format(message.timestamp),
+              if (extra > 0)
+                ColoredBox(
+                  color: Colors.black.withValues(alpha: 0.5),
+                  child: Center(
+                    child: Text(
+                      '+$extra',
                       style: const TextStyle(
-                        fontSize: 11,
-                        color: AppColors.textSecondary,
+                        color: Colors.white,
+                        fontSize: 26,
+                        fontWeight: FontWeight.w800,
                       ),
                     ),
-                  if (showTime && isSent) ...[
-                    const SizedBox(width: 3),
-                    Icon(
-                      message.isRead ? Icons.done_all : Icons.done,
-                      size: 14,
-                      color: message.isRead
-                          ? AppColors.primary
-                          : AppColors.textSecondary,
-                    ),
-                  ],
-                ],
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildContent() {
-    switch (message.type) {
-      case MessageType.image:
-        return _buildImageContent(isGif: false);
-      case MessageType.gif:
-        return _buildImageContent(isGif: true);
-      case MessageType.video:
-        return _buildVideoContent();
-      case MessageType.sticker:
-        return _buildImageContent(isGif: false);
-      case MessageType.text:
-        return _buildTextContent();
-    }
-  }
-
-  Widget _buildTextContent() {
-    final decrypted = EncryptionService.decrypt(message.content, chatKey);
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // Sender name (group chats)
-          if (showSenderName)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: Text(
-                senderName ?? '...',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: _senderColor(message.senderId),
+                  ),
                 ),
-              ),
-            ),
-
-          // Reply quote
-          if (message.hasReply)
-            _ReplyQuote(
-              replyToContent: message.replyToContent!,
-              replyToSenderId: message.replyToSenderId,
-              replyToType: message.replyToType,
-              chatKey: chatKey,
-              isSent: isSent,
-            ),
-
-          // Message text with link detection
-          _buildTextWithLinks(decrypted),
-        ],
-      ),
-    );
-  }
-
-  // Consistent color per sender
-  Color _senderColor(String uid) {
-    final colors = [
-      Colors.red.shade400,
-      Colors.green.shade600,
-      Colors.blue.shade600,
-      Colors.orange.shade600,
-      Colors.purple.shade400,
-      Colors.teal.shade600,
-    ];
-    return colors[uid.hashCode.abs() % colors.length];
-  }
-
-  Widget _buildTextWithLinks(String text) {
-    // Regex to detect URLs
-    final urlRegex = RegExp(r'(https?://[^\s]+)', caseSensitive: false);
-
-    final matches = urlRegex.allMatches(text);
-
-    if (matches.isEmpty) {
-      return Text(
-        text,
-        style: TextStyle(
-          fontSize: 15,
-          color: isSent ? Colors.white : AppColors.textPrimary,
-          height: 1.3,
+              if (isSent)
+                UploadOverlay(messageId: m.id, failed: false, compact: true),
+            ],
+          ),
         ),
       );
     }
 
-    // Build spans with clickable URLs
-    final spans = <InlineSpan>[];
-    int lastEnd = 0;
+    return Stack(
+      children: [
+        Padding(
+          padding: const EdgeInsets.all(3),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(15),
+            child: SizedBox(
+              width: size,
+              child: Wrap(
+                spacing: 4,
+                runSpacing: 4,
+                children: [
+                  for (var i = 0; i < shown.length; i++) cell(shown[i], i),
+                ],
+              ),
+            ),
+          ),
+        ),
+        Positioned(
+          right: 9,
+          bottom: 9,
+          child: _chip(_footer(color: Colors.white)),
+        ),
+      ],
+    );
+  }
 
+  bool get _bare => message.type == MessageType.sticker && !message.isDeleted;
+
+  /// A scheduled message that has not gone out yet.
+  bool get _waiting {
+    final at = message.extra['sched'];
+    return at is int && at > DateTime.now().millisecondsSinceEpoch;
+  }
+
+  Widget _footer({Color? color}) {
+    final c = color ?? _meta;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (message.isStarred)
+          Padding(
+            padding: const EdgeInsets.only(right: 3),
+            child: Icon(Icons.star_rounded, size: 12, color: c),
+          ),
+        if (message.expiresAt != null)
+          Padding(
+            padding: const EdgeInsets.only(right: 3),
+            child: Icon(Icons.timer_outlined, size: 11, color: c),
+          ),
+        if (message.isEdited && !message.isDeleted)
+          Text('edited  '.tr, style: TextStyle(fontSize: 10.5, color: c)),
+        if (_waiting) ...[
+          Icon(Icons.schedule_send_rounded, size: 12, color: c),
+          const SizedBox(width: 3),
+          Text(
+            '${'Scheduled'.tr} · ',
+            style: TextStyle(fontSize: 10.5, color: c),
+          ),
+        ],
+        Text(
+          _waiting
+              ? DateFormat('d MMM, h:mm a').format(message.timestamp)
+              : _time.format(message.timestamp),
+          style: TextStyle(fontSize: 10.5, color: c),
+        ),
+        if (isSent && !message.isDeleted && !_waiting) ...[
+          const SizedBox(width: 3),
+          PopSwitcher(child: _tick(c)),
+        ],
+      ],
+    );
+  }
+
+  Widget _tick(Color c) {
+    switch (status) {
+      case MessageStatus.sending:
+        return Icon(
+          Icons.schedule_rounded,
+          key: const ValueKey('sending'),
+          size: 13,
+          color: c,
+        );
+      case MessageStatus.failed:
+        return const Icon(
+          Icons.error_rounded,
+          key: ValueKey('failed'),
+          size: 14,
+          color: Color(0xFFFFC2C2),
+        );
+      case MessageStatus.sent:
+        return Icon(
+          Icons.done_rounded,
+          key: const ValueKey('sent'),
+          size: 14,
+          color: c,
+        );
+      case MessageStatus.delivered:
+        return Icon(
+          Icons.done_all_rounded,
+          key: const ValueKey('delivered'),
+          size: 14,
+          color: c,
+        );
+      case MessageStatus.read:
+        return const Icon(
+          Icons.done_all_rounded,
+          key: ValueKey('read'),
+          size: 14,
+          color: AppColors.readTick,
+        );
+    }
+  }
+
+  Widget _senderLabel() {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 3),
+      child: Text(
+        senderName ?? '…',
+        style: TextStyle(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w700,
+          color: _senderColor(message.senderId),
+        ),
+      ),
+    );
+  }
+
+  // Consistent colour per sender (stable across launches — no hashCode).
+  static const List<Color> _senderColors = [
+    Color(0xFFE5534B),
+    Color(0xFF2E9E5B),
+    Color(0xFF2F7DE1),
+    Color(0xFFE0822D),
+    Color(0xFF9B59D0),
+    Color(0xFF1B9AAA),
+  ];
+
+  Color _senderColor(String uid) {
+    var sum = 0;
+    for (final unit in uid.codeUnits) {
+      sum = (sum + unit) & 0xFFFF;
+    }
+    return _senderColors[sum % _senderColors.length];
+  }
+
+  // ── Text / deleted ─────────────────────────────────────────────────────────
+  Widget _buildText() {
+    if (message.isDeleted) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 7),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.block_rounded, size: 15, color: _meta),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                isSent
+                    ? 'You deleted this message'.tr
+                    : 'This message was deleted'.tr,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontStyle: FontStyle.italic,
+                  color: _meta,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            _footer(),
+          ],
+        ),
+      );
+    }
+
+    // The bubble is as wide as its widest part (the text, or a quoted
+    // story / reply / link), and every quote card stretches to that width.
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 10, 6),
+      child: IntrinsicWidth(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (showSenderName) _senderLabel(),
+            if (message.hasReply)
+              GestureDetector(
+                onTap: onReplyTap,
+                child: _ReplyQuote(
+                  message: message,
+                  isSent: isSent,
+                  myUid: myUid,
+                ),
+              ),
+            if (message.extra['story'] is Map)
+              StoryQuote(
+                story: Map<String, dynamic>.from(message.extra['story'] as Map),
+                isSent: isSent,
+              ),
+            if (message.extra['lp'] is Map)
+              LinkPreviewCard(
+                preview: Map<String, dynamic>.from(message.extra['lp'] as Map),
+                isSent: isSent,
+              ),
+            // Text on the left; the time sits in the bottom-right corner, in
+            // space kept free at the end of the last line (or on a line of its
+            // own when that line is full).
+            Stack(
+              children: [
+                _textWithLinks(
+                  _storyLikeText ?? message.content,
+                  trailing: WidgetSpan(
+                    alignment: PlaceholderAlignment.bottom,
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 8),
+                      child: Visibility(
+                        visible: false,
+                        maintainSize: true,
+                        maintainAnimation: true,
+                        maintainState: true,
+                        child: _footer(),
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(right: 0, bottom: 1, child: _footer()),
+              ],
+            ),
+            if (status == MessageStatus.failed && onRetry != null)
+              GestureDetector(
+                onTap: onRetry,
+                child: Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text(
+                    'Not sent · Tap to retry'.tr,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFFFFD5D5),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  static final RegExp _tokenRegex = RegExp(
+    r'(https?://[^\s]+)|((?<=^|\s)@[a-zA-Z0-9._]{3,20})',
+    caseSensitive: false,
+  );
+
+  /// The message text with tappable links and @mentions; [trailing] is
+  /// placed after the last word (room kept for the time).
+  Widget _textWithLinks(String text, {InlineSpan? trailing}) {
+    final base = TextStyle(fontSize: 15.5, color: _fg, height: 1.32);
+    final matches = _tokenRegex.allMatches(text);
+    if (matches.isEmpty) {
+      return Text.rich(
+        TextSpan(
+          style: base,
+          children: [
+            TextSpan(text: text),
+            ?trailing,
+          ],
+        ),
+      );
+    }
+
+    final linkColor = isSent ? const Color(0xFFD6F0FF) : AppColors.primary;
+    final spans = <InlineSpan>[];
+    var lastEnd = 0;
     for (final match in matches) {
-      // Text before URL
       if (match.start > lastEnd) {
+        spans.add(TextSpan(text: text.substring(lastEnd, match.start)));
+      }
+      final token = match.group(0)!;
+      if (token.startsWith('@')) {
+        // @mention: bold, and tinted when it is me.
+        final me =
+            myUsername.isNotEmpty &&
+            token.substring(1).toLowerCase() == myUsername;
         spans.add(
           TextSpan(
-            text: text.substring(lastEnd, match.start),
+            text: token,
             style: TextStyle(
-              fontSize: 15,
-              color: isSent ? Colors.white : AppColors.textPrimary,
-              height: 1.3,
+              fontWeight: FontWeight.w700,
+              color: isSent ? Colors.white : AppColors.primary,
+              backgroundColor: me
+                  ? (isSent
+                        ? Colors.white.withValues(alpha: 0.22)
+                        : AppColors.surfaceTint)
+                  : null,
+            ),
+          ),
+        );
+      } else {
+        spans.add(
+          WidgetSpan(
+            // Not "baseline": the bubble measures its text, which baseline
+            // placeholders do not allow.
+            alignment: PlaceholderAlignment.middle,
+            child: GestureDetector(
+              onTap: () => _launchUrl(token),
+              child: Text(
+                token,
+                style: base.copyWith(
+                  color: linkColor,
+                  decoration: TextDecoration.underline,
+                  decorationColor: linkColor,
+                ),
+              ),
             ),
           ),
         );
       }
-
-      // URL span
-      final url = match.group(0)!;
-      spans.add(
-        WidgetSpan(
-          child: GestureDetector(
-            onTap: () => _launchUrl(url),
-            child: Text(
-              url,
-              style: TextStyle(
-                fontSize: 15,
-                color: isSent ? Colors.lightBlueAccent : Colors.blue.shade700,
-                decoration: TextDecoration.underline,
-                decorationColor: isSent
-                    ? Colors.lightBlueAccent
-                    : Colors.blue.shade700,
-                height: 1.3,
-              ),
-            ),
-          ),
-        ),
-      );
-
       lastEnd = match.end;
     }
-
-    // Remaining text after last URL
     if (lastEnd < text.length) {
-      spans.add(
-        TextSpan(
-          text: text.substring(lastEnd),
-          style: TextStyle(
-            fontSize: 15,
-            color: isSent ? Colors.white : AppColors.textPrimary,
-            height: 1.3,
-          ),
-        ),
-      );
+      spans.add(TextSpan(text: text.substring(lastEnd)));
     }
-
-    return RichText(text: TextSpan(children: spans));
+    if (trailing != null) spans.add(trailing);
+    return Text.rich(TextSpan(style: base, children: spans));
   }
 
   Future<void> _launchUrl(String url) async {
     final uri = Uri.tryParse(url);
     if (uri == null) return;
+    // Our own group / call / profile links open right here.
+    if (DeepLinks.isOurs(uri) && await DeepLinks.handle(uri)) return;
     try {
       await launchUrl(uri, mode: LaunchMode.externalApplication);
     } catch (_) {
       if (bubbleContext.mounted) {
-        ScaffoldMessenger.of(
-          bubbleContext,
-        ).showSnackBar(const SnackBar(content: Text('Could not open link')));
+        showAppSnack(bubbleContext, 'Could not open link'.tr, error: true);
       }
     }
   }
 
-  Widget _buildImageContent({required bool isGif}) {
-    final url = message.imageUrl ?? '';
+  // ── Media ──────────────────────────────────────────────────────────────────
+  Widget _buildMedia(BuildContext context) {
+    final isVideo = message.type == MessageType.video;
+    // Photos and videos can carry a caption (sent with them).
+    final caption = message.type == MessageType.image || isVideo
+        ? message.content.trim()
+        : '';
+    final localPath = ChatRepository.instance.localFilePath(message);
+    final sticker = message.type == MessageType.sticker;
+    final width = sticker ? 160.0 : 236.0;
+    final height = sticker ? 160.0 : (isVideo ? 190.0 : 250.0);
+    final cacheWidth = (width * MediaQuery.devicePixelRatioOf(context)).round();
+
+    Widget placeholder({IconData? icon}) => Container(
+      width: width,
+      height: height,
+      color: isSent
+          ? Colors.white.withValues(alpha: 0.18)
+          : AppColors.surfaceTint,
+      alignment: Alignment.center,
+      child: icon == null
+          ? const SizedBox(
+              width: 22,
+              height: 22,
+              child: CircularProgressIndicator(strokeWidth: 2.2),
+            )
+          : Icon(icon, size: 36, color: AppColors.offline),
+    );
+
+    final repo = ChatRepository.instance;
+    final encrypted = message.isEncryptedMedia;
+    final localThumb = isVideo ? repo.localThumbPath(message) : null;
+
+    Widget fromFile(String path) => Image.file(
+      File(path),
+      width: width,
+      height: height,
+      fit: sticker ? BoxFit.contain : BoxFit.cover,
+      cacheWidth: message.type == MessageType.gif ? null : cacheWidth,
+      gaplessPlayback: true,
+      errorBuilder: (_, _, _) => placeholder(icon: Icons.broken_image),
+    );
+
+    Widget picture;
+    final remote = isVideo ? message.thumbnailUrl : message.imageUrl;
+    if (!isVideo && localPath != null) {
+      // On-device copy: instant, offline, no network.
+      picture = fromFile(localPath);
+    } else if (isVideo && localThumb != null) {
+      picture = fromFile(localThumb);
+    } else if (encrypted) {
+      // What is on the server is ciphertext: fetch + decrypt it onto the
+      // phone (once), then this bubble rebuilds from the local file.
+      if (isVideo) {
+        repo.downloadThumbnail(message);
+        picture = placeholder(icon: Icons.videocam_rounded);
+      } else if (AppSettings.instance.photos == AutoDownload.always) {
+        repo.downloadMedia(message);
+        picture = placeholder();
+      } else {
+        // Auto-download is limited: fetch only when the user asks.
+        picture = GestureDetector(
+          onTap: () => repo.downloadMedia(message),
+          child: placeholder(icon: Icons.download_for_offline_rounded),
+        );
+      }
+    } else if (remote != null && remote.isNotEmpty) {
+      picture = CachedNetworkImage(
+        imageUrl: remote,
+        cacheManager: AmigosImageCacheManager.instance,
+        width: width,
+        height: height,
+        fit: BoxFit.cover,
+        memCacheWidth: message.type == MessageType.gif ? null : cacheWidth,
+        fadeInDuration: const Duration(milliseconds: 160),
+        placeholder: (_, _) => placeholder(),
+        errorWidget: (_, _, _) => placeholder(
+          icon: isVideo ? Icons.videocam_rounded : Icons.broken_image,
+        ),
+      );
+    } else {
+      picture = placeholder(
+        icon: isVideo ? Icons.videocam_rounded : Icons.broken_image,
+      );
+    }
 
     return GestureDetector(
-      onTap: _previewImage,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 220, maxHeight: 280),
-        child: ClipRRect(
-          borderRadius: BorderRadius.only(
-            topLeft: const Radius.circular(16),
-            topRight: const Radius.circular(16),
-            bottomLeft: Radius.circular(isSent ? 16 : 4),
-            bottomRight: Radius.circular(isSent ? 4 : 16),
-          ),
-          child: isGif
-              ? Image.network(
-                  url,
-                  fit: BoxFit.cover,
-                  width: 220,
-                  // Image.network natively plays GIFs
-                  gaplessPlayback: true,
-                  loadingBuilder: (_, child, progress) {
-                    if (progress == null) return child;
-                    return Container(
-                      width: 220,
-                      height: 160,
-                      color: AppColors.divider.withValues(alpha: 0.3),
-                      child: const Center(child: CircularProgressIndicator()),
-                    );
-                  },
-                )
-              : CachedNetworkImage(
-                  imageUrl: url,
-                  cacheManager: AmigosImageCacheManager.instance,
-                  fit: BoxFit.cover,
-                  placeholder: (_, _) => Container(
-                    width: 220,
-                    height: 200,
-                    color: AppColors.divider.withValues(alpha: 0.3),
-                    child: const Center(child: CircularProgressIndicator()),
-                  ),
-                  errorWidget: (_, _, _) => Container(
-                    width: 220,
-                    height: 200,
-                    color: AppColors.divider.withValues(alpha: 0.3),
-                    child: const Icon(Icons.broken_image, size: 40),
+      onTap: onOpenMedia != null && message.type != MessageType.gif
+          ? () => onOpenMedia!(message)
+          : (isVideo ? _openVideo : _openImage),
+      child: Stack(
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (showSenderName)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+                  child: _senderLabel(),
+                ),
+              Padding(
+                padding: const EdgeInsets.all(3),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(15),
+                  child: Stack(
+                    children: [
+                      picture,
+                      if (isVideo)
+                        Positioned.fill(
+                          child: Center(
+                            child: Container(
+                              width: 54,
+                              height: 54,
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.55),
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Icon(
+                                Icons.play_arrow_rounded,
+                                color: Colors.white,
+                                size: 36,
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (message.type == MessageType.gif)
+                        Positioned(
+                          left: 7,
+                          bottom: 7,
+                          child: _chip(
+                            const Text(
+                              'GIF',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (message.extra['hd'] == true)
+                        Positioned(
+                          left: 7,
+                          bottom: 7,
+                          child: _chip(
+                            const Text(
+                              'HD',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 0.4,
+                              ),
+                            ),
+                          ),
+                        ),
+                      // Time + ticks over the picture (under the caption
+                      // when there is one).
+                      if (caption.isEmpty)
+                        Positioned(
+                          right: 6,
+                          bottom: 6,
+                          child: _chip(_footer(color: Colors.white)),
+                        ),
+                    ],
                   ),
                 ),
-        ),
+              ),
+              if (caption.isNotEmpty)
+                SizedBox(
+                  width: width + 6,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(10, 3, 9, 6),
+                    child: Stack(
+                      children: [
+                        _textWithLinks(
+                          caption,
+                          trailing: WidgetSpan(
+                            alignment: PlaceholderAlignment.bottom,
+                            child: Padding(
+                              padding: const EdgeInsets.only(left: 8),
+                              child: Visibility(
+                                visible: false,
+                                maintainSize: true,
+                                maintainAnimation: true,
+                                maintainState: true,
+                                child: _footer(),
+                              ),
+                            ),
+                          ),
+                        ),
+                        Positioned(right: 0, bottom: 1, child: _footer()),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          // Uploading: ring with the percentage; failed: retry.
+          if (isSent && !message.isDeleted)
+            Positioned.fill(
+              child: UploadOverlay(
+                messageId: message.id,
+                failed: status == MessageStatus.failed,
+                onRetry: onRetry,
+              ),
+            ),
+        ],
       ),
     );
   }
 
-  void _previewImage() {
+  Widget _chip(Widget child) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+    decoration: BoxDecoration(
+      color: Colors.black.withValues(alpha: 0.45),
+      borderRadius: BorderRadius.circular(10),
+    ),
+    child: child,
+  );
+
+  void _openImage() {
+    final local = ChatRepository.instance.localFilePath(message);
+    // Encrypted pictures can only be shown once decrypted onto the phone.
+    if (local == null && message.isEncryptedMedia) return;
     Navigator.of(bubbleContext).push(
       PageRouteBuilder(
         opaque: true,
@@ -338,211 +956,343 @@ class MessageBubble extends StatelessWidget {
         pageBuilder: (_, _, _) => ImagePreviewDialog(
           imageUrl: message.imageUrl ?? '',
           isGif: message.type == MessageType.gif,
+          localPath: local,
         ),
-        transitionsBuilder: (_, animation, _, child) {
-          return FadeTransition(opacity: animation, child: child);
-        },
+        transitionsBuilder: (_, animation, _, child) =>
+            FadeTransition(opacity: animation, child: child),
       ),
     );
   }
 
-  Widget _buildVideoContent() {
-    final thumb = thumbnailUrl ?? message.thumbnailUrl;
+  Future<void> _openVideo() async {
+    final repo = ChatRepository.instance;
+    var local = repo.localFilePath(message);
 
-    return GestureDetector(
-      onTap: _previewVideo,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 220, maxHeight: 280),
-        child: ClipRRect(
-          borderRadius: BorderRadius.only(
-            topLeft: const Radius.circular(16),
-            topRight: const Radius.circular(16),
-            bottomLeft: Radius.circular(isSent ? 16 : 4),
-            bottomRight: Radius.circular(isSent ? 4 : 16),
-          ),
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              // Thumbnail
-              if (thumb != null && thumb.isNotEmpty)
-                CachedNetworkImage(
-                  imageUrl: thumb,
-                  cacheManager: AmigosImageCacheManager.instance,
-                  width: 220,
-                  height: 180,
-                  fit: BoxFit.cover,
-                  placeholder: (_, _) => Container(
-                    width: 220,
-                    height: 180,
-                    color: Colors.black45,
-                    child: const Center(
-                      child: CircularProgressIndicator(color: Colors.white),
-                    ),
-                  ),
-                  errorWidget: (_, _, _) =>
-                      Container(width: 220, height: 180, color: Colors.black45),
-                )
-              else
-                Container(width: 220, height: 180, color: Colors.black54),
-
-              // Play icon overlay
-              Container(
-                width: 52,
-                height: 52,
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.6),
-                  shape: BoxShape.circle,
-                ),
-                child: const Icon(
-                  Icons.play_arrow,
-                  color: Colors.white,
-                  size: 32,
+    if (local == null && message.isEncryptedMedia) {
+      // Encrypted video cannot be streamed: download + decrypt first.
+      final navigator = Navigator.of(bubbleContext);
+      showDialog<void>(
+        context: bubbleContext,
+        barrierDismissible: false,
+        builder: (_) => PopScope(
+          canPop: false,
+          child: Center(
+            child: Card(
+              child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: 28, vertical: 22),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    CircularProgressIndicator(),
+                    SizedBox(height: 16),
+                    Text('Downloading video…'.tr),
+                  ],
                 ),
               ),
-
-              // Video label at bottom
-              Positioned(
-                bottom: 0,
-                left: 0,
-                right: 0,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  color: Colors.black.withValues(alpha: 0.4),
-                  child: const Row(
-                    children: [
-                      Icon(Icons.videocam, color: Colors.white, size: 14),
-                      SizedBox(width: 4),
-                      Text(
-                        'Video',
-                        style: TextStyle(color: Colors.white, fontSize: 12),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
+            ),
           ),
         ),
-      ),
-    );
-  }
+      );
+      local = await repo.downloadMedia(message);
+      if (navigator.mounted) navigator.pop();
+      if (local == null) {
+        if (bubbleContext.mounted) {
+          showAppSnack(
+            bubbleContext,
+            'Could not download the video'.tr,
+            error: true,
+          );
+        }
+        return;
+      }
+    } else if (local == null) {
+      // Older, unencrypted video: stream now, keep a copy for next time.
+      repo.downloadMedia(message);
+    }
 
-  void _previewVideo() {
+    if (!bubbleContext.mounted) return;
     Navigator.of(bubbleContext).push(
       PageRouteBuilder(
         opaque: true,
         barrierColor: Colors.black,
-        pageBuilder: (_, _, _) =>
-            VideoPlayerScreen(videoUrl: message.imageUrl ?? ''),
-        transitionsBuilder: (_, animation, _, child) {
-          return FadeTransition(opacity: animation, child: child);
-        },
+        pageBuilder: (_, _, _) => VideoPlayerScreen(
+          videoUrl: message.imageUrl ?? '',
+          localPath: local,
+        ),
+        transitionsBuilder: (_, animation, _, child) =>
+            FadeTransition(opacity: animation, child: child),
       ),
     );
   }
 }
 
-class _ReplyQuote extends StatelessWidget {
-  final String replyToContent; // encrypted
-  final String? replyToSenderId;
-  final MessageType? replyToType;
-  final String chatKey;
+/// The story a chat message replies to (or likes): a small cover picture
+/// with a label. Tapping it opens the story while it still exists.
+class StoryQuote extends StatelessWidget {
+  final Map<String, dynamic> story;
   final bool isSent;
 
-  const _ReplyQuote({
-    required this.replyToContent,
-    required this.chatKey,
-    required this.isSent,
-    this.replyToSenderId,
-    this.replyToType,
-  });
+  const StoryQuote({super.key, required this.story, required this.isSent});
 
   @override
   Widget build(BuildContext context) {
-    Widget content;
+    final cover = (story['u'] ?? '').toString();
+    final isVideo = story['v'] == true;
+    final text = (story['t'] ?? '').toString();
+    final bg = story['bg'] is int ? Color(story['bg'] as int) : null;
+    final like = story['like'] == true;
+    final fg = isSent
+        ? Colors.white.withValues(alpha: 0.92)
+        : AppColors.textSecondary;
+    final title = isSent ? 'Their story'.tr : 'Your story'.tr;
 
-    if (replyToType == MessageType.gif) {
-      content = const Text(
-        '🎞 GIF',
-        style: TextStyle(fontSize: 12, fontStyle: FontStyle.italic),
+    Widget thumb;
+    if (cover.isNotEmpty) {
+      thumb = CachedNetworkImage(
+        imageUrl: cover,
+        cacheManager: AmigosImageCacheManager.instance,
+        memCacheWidth: 150,
+        fit: BoxFit.cover,
+        // The story has been deleted since.
+        errorWidget: (_, _, _) => _placeholder(isVideo, fg),
       );
-    } else if (replyToType == MessageType.video) {
-      content = const Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.videocam, size: 14, color: AppColors.textSecondary),
-          SizedBox(width: 4),
-          Text(
-            'Video',
-            style: TextStyle(fontSize: 12, fontStyle: FontStyle.italic),
-          ),
-        ],
-      );
-    } else if (replyToType == MessageType.image ||
-        replyToType == MessageType.sticker) {
-      content = Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // Show small thumbnail if content is a URL
-          if (replyToContent.startsWith('http'))
-            ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: CachedNetworkImage(
-                imageUrl: replyToContent,
-                cacheManager: AmigosImageCacheManager.instance,
-                width: 40,
-                height: 40,
-                fit: BoxFit.cover,
-              ),
-            )
-          else
-            const Icon(Icons.image, size: 14, color: AppColors.textSecondary),
-          const SizedBox(width: 4),
-          const Text(
-            'Photo',
-            style: TextStyle(fontSize: 12, fontStyle: FontStyle.italic),
-          ),
-        ],
+    } else if (text.isNotEmpty) {
+      thumb = Container(
+        color: bg ?? AppColors.primary,
+        alignment: Alignment.center,
+        padding: const EdgeInsets.all(4),
+        child: Text(
+          text,
+          textAlign: TextAlign.center,
+          maxLines: 4,
+          overflow: TextOverflow.ellipsis,
+          style: storyFont(
+            (story['f'] as num?)?.toInt() ?? 0,
+          ).copyWith(color: Colors.white, fontSize: 9, height: 1.15),
+        ),
       );
     } else {
-      // Text
-      String preview = EncryptionService.decrypt(replyToContent, chatKey);
-      if (preview.length > 60) preview = '${preview.substring(0, 60)}...';
-      content = Text(
-        preview,
-        style: TextStyle(
-          fontSize: 12,
-          color: isSent
-              ? Colors.white.withValues(alpha: 0.85)
-              : AppColors.textSecondary,
-          fontStyle: FontStyle.italic,
-        ),
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-      );
+      thumb = _placeholder(isVideo, fg);
     }
 
-    return Container(
-      margin: const EdgeInsets.only(bottom: 4),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: isSent
-            ? Colors.white.withValues(alpha: 0.2)
-            : AppColors.primary.withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(8),
-        border: Border(
-          left: BorderSide(
-            color: isSent
-                ? Colors.white.withValues(alpha: 0.7)
-                : AppColors.primary,
-            width: 3,
+    return GestureDetector(
+      onTap: () => Navigator.pushNamed(
+        context,
+        AppRoutes.postDetails,
+        arguments: (story['id'] ?? '').toString(),
+      ),
+      child: Container(
+        constraints: const BoxConstraints(minWidth: 200),
+        margin: const EdgeInsets.only(bottom: 6),
+        padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+        decoration: BoxDecoration(
+          color: isSent
+              ? Colors.white.withValues(alpha: 0.16)
+              : AppColors.surfaceTint,
+          borderRadius: BorderRadius.circular(10),
+          border: Border(
+            left: BorderSide(
+              color: isSent ? Colors.white : AppColors.primary,
+              width: 3,
+            ),
           ),
         ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: isSent ? Colors.white : AppColors.primary,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        like
+                            ? Icons.favorite_rounded
+                            : (isVideo
+                                  ? Icons.videocam_rounded
+                                  : Icons.auto_stories_rounded),
+                        size: 14,
+                        color: like ? const Color(0xFFFF4D6D) : fg,
+                      ),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          like
+                              ? 'Liked'.tr
+                              : (isVideo ? 'Video'.tr : 'Story'.tr),
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12.5, color: fg),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: SizedBox(width: 40, height: 64, child: thumb),
+            ),
+          ],
+        ),
       ),
-      child: content,
+    );
+  }
+
+  static Widget _placeholder(bool isVideo, Color fg) => Container(
+    color: Colors.black.withValues(alpha: 0.12),
+    alignment: Alignment.center,
+    child: Icon(
+      isVideo ? Icons.videocam_rounded : Icons.auto_stories_rounded,
+      size: 18,
+      color: fg,
+    ),
+  );
+}
+
+class _ReplyQuote extends StatelessWidget {
+  final MessageModel message;
+  final bool isSent;
+  final String? myUid;
+
+  const _ReplyQuote({
+    required this.message,
+    required this.isSent,
+    required this.myUid,
+  });
+
+  static IconData? _iconOf(MessageType type) => switch (type) {
+    MessageType.text => null,
+    MessageType.image => Icons.photo_rounded,
+    MessageType.video => Icons.videocam_rounded,
+    MessageType.gif => Icons.gif_box_rounded,
+    MessageType.sticker => Icons.emoji_emotions_rounded,
+    MessageType.audio => Icons.mic_rounded,
+    MessageType.file => Icons.description_rounded,
+    MessageType.location => Icons.location_on_rounded,
+    MessageType.contact => Icons.person_rounded,
+    MessageType.poll => Icons.poll_rounded,
+  };
+
+  static bool _hasPicture(MessageType type) =>
+      type == MessageType.image ||
+      type == MessageType.video ||
+      type == MessageType.sticker ||
+      type == MessageType.gif;
+
+  /// A picture of the quoted message from this phone (its photo, video
+  /// frame or sticker), if it is here.
+  static Future<String?> _picture(String id) async {
+    final repo = ChatRepository.instance;
+    final m = await repo.getMessage(id);
+    if (m == null || m.isDeleted || m.extra['vo'] == true) return null;
+    if (m.type == MessageType.video) return repo.localThumbPath(m);
+    return repo.localFilePath(m);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final type = message.replyToType ?? MessageType.text;
+    final body = message.replyToContent ?? '';
+    final fg = isSent
+        ? Colors.white.withValues(alpha: 0.88)
+        : AppColors.textSecondary;
+    final accent = isSent ? Colors.white : AppColors.primary;
+    final from = message.replyToSenderId;
+    final me = myUid;
+    final name = from == null
+        ? ''
+        : from == me
+        ? 'You'.tr
+        : (UserCache.instance.peek(from)?.name ?? '');
+    final icon = _iconOf(type);
+    final label = type == MessageType.text ? body : body.tr;
+
+    final text = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (name.isNotEmpty)
+          Text(
+            name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              color: accent,
+            ),
+          ),
+        Row(
+          children: [
+            if (icon != null) ...[
+              Icon(icon, size: 15, color: fg),
+              const SizedBox(width: 5),
+            ],
+            Flexible(
+              child: Text(
+                label,
+                maxLines: type == MessageType.text ? 2 : 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 13, color: fg, height: 1.25),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      constraints: const BoxConstraints(minHeight: 48),
+      decoration: BoxDecoration(
+        color: isSent
+            ? Colors.white.withValues(alpha: 0.16)
+            : AppColors.surfaceTint,
+        borderRadius: BorderRadius.circular(10),
+        border: Border(left: BorderSide(color: accent, width: 3)),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Row(
+        children: [
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 7, 10, 7),
+              child: text,
+            ),
+          ),
+          if (_hasPicture(type) && message.replyToId != null)
+            FutureBuilder<String?>(
+              future: _picture(message.replyToId!),
+              builder: (context, snap) {
+                final path = snap.data;
+                if (path == null) return const SizedBox.shrink();
+                return SizedBox(
+                  width: 48,
+                  height: 48,
+                  child: Image.file(
+                    File(path),
+                    fit: BoxFit.cover,
+                    cacheWidth: 144,
+                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
     );
   }
 }

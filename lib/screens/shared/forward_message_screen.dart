@@ -1,3 +1,5 @@
+import '../../widgets/common/list_card.dart';
+import 'package:amigos/l10n/l10n.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -5,18 +7,13 @@ import '../../config/app_colors.dart';
 import '../../models/group_model.dart';
 import '../../models/message_model.dart';
 import '../../models/user_model.dart';
-import '../../services/encryption_service.dart';
+import '../../services/chat_repository.dart';
 import '../../services/firestore_service.dart';
 
 class ForwardMessageScreen extends StatefulWidget {
   final List<MessageModel> messages;
-  final String sourceChatKey;
 
-  const ForwardMessageScreen({
-    super.key,
-    required this.messages,
-    required this.sourceChatKey,
-  });
+  const ForwardMessageScreen({super.key, required this.messages});
 
   @override
   State<ForwardMessageScreen> createState() => _ForwardMessageScreenState();
@@ -74,54 +71,34 @@ class _ForwardMessageScreenState extends State<ForwardMessageScreen> {
         final type = parts[0];
         final id = parts.sublist(1).join(':');
 
-        for (final message in widget.messages) {
+        // Oldest first so they arrive in their original order.
+        final ordered = [...widget.messages]
+          ..sort((x, y) => x.timestamp.compareTo(y.timestamp));
+
+        for (final message in ordered) {
+          if (message.isDeleted || message.isUndecryptable) continue;
           if (type == 'user') {
-            final chatId = _firestoreService.getChatId(_currentUid, id);
-            final newKey = EncryptionService.deriveChatKey(_currentUid, id);
-
-            // Decrypt from source then re-encrypt for target
-            String content = message.content;
-            if (message.type == MessageType.text &&
-                message.content != '[Image]') {
-              final decrypted = EncryptionService.decrypt(
-                message.content,
-                widget.sourceChatKey,
-              );
-              content = EncryptionService.encrypt(decrypted, newKey);
-            }
-
-            await _firestoreService.forwardMessageToChat(
-              chatId: chatId,
-              senderId: _currentUid,
-              receiverId: id,
-              content: content,
+            await ChatRepository.instance.send(
+              convId: ChatRepository.chatIdFor(_currentUid, id),
+              isGroup: false,
+              recipients: [id],
               type: message.type,
-              imageUrl: message.imageUrl,
+              text: message.type == MessageType.text ? message.content : '',
+              mediaUrl: message.imageUrl,
+              thumbnailUrl: message.thumbnailUrl,
+              mediaKey: message.mediaKey,
             );
           } else if (type == 'group') {
-            final group = _groups.firstWhere(
-              (g) => g.id == id,
-              orElse: () => _groups.first,
-            );
-            final groupKey = _firestoreService.getGroupEncryptionKey(id);
-
-            String content = message.content;
-            if (message.type == MessageType.text &&
-                message.content != '[Image]') {
-              final decrypted = EncryptionService.decrypt(
-                message.content,
-                widget.sourceChatKey,
-              );
-              content = EncryptionService.encrypt(decrypted, groupKey);
-            }
-
-            await _firestoreService.forwardMessageToGroup(
-              groupId: id,
-              senderId: _currentUid,
-              memberIds: group.members,
-              content: content,
+            final group = _groups.firstWhere((g) => g.id == id);
+            await ChatRepository.instance.send(
+              convId: id,
+              isGroup: true,
+              recipients: group.members.where((u) => u != _currentUid).toList(),
               type: message.type,
-              imageUrl: message.imageUrl,
+              text: message.type == MessageType.text ? message.content : '',
+              mediaUrl: message.imageUrl,
+              thumbnailUrl: message.thumbnailUrl,
+              mediaKey: message.mediaKey,
             );
           }
         }
@@ -144,7 +121,7 @@ class _ForwardMessageScreenState extends State<ForwardMessageScreen> {
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Failed to forward message.')),
+          SnackBar(content: Text('Failed to forward message.'.tr)),
         );
       }
     } finally {
@@ -158,7 +135,7 @@ class _ForwardMessageScreenState extends State<ForwardMessageScreen> {
         .where(
           (f) =>
               f.name.toLowerCase().contains(_searchQuery) ||
-              f.email.toLowerCase().contains(_searchQuery),
+              f.username.contains(_searchQuery),
         )
         .toList();
     final filteredGroups = _groups
@@ -170,7 +147,7 @@ class _ForwardMessageScreenState extends State<ForwardMessageScreen> {
       appBar: AppBar(
         title: Text(
           _selectedIds.isEmpty
-              ? 'Forward to'
+              ? 'Forward to'.tr
               : '${_selectedIds.length} selected',
         ),
         actions: [
@@ -187,7 +164,7 @@ class _ForwardMessageScreenState extends State<ForwardMessageScreen> {
                 : IconButton(
                     icon: const Icon(Icons.send),
                     onPressed: _handleForward,
-                    tooltip: 'Send',
+                    tooltip: 'Send'.tr,
                   ),
         ],
       ),
@@ -202,8 +179,8 @@ class _ForwardMessageScreenState extends State<ForwardMessageScreen> {
                     onChanged: (val) =>
                         setState(() => _searchQuery = val.toLowerCase()),
                     decoration: InputDecoration(
-                      hintText: 'Search chats...',
-                      prefixIcon: const Icon(
+                      hintText: 'Search chats...'.tr,
+                      prefixIcon: Icon(
                         Icons.search,
                         color: AppColors.textSecondary,
                       ),
@@ -217,10 +194,10 @@ class _ForwardMessageScreenState extends State<ForwardMessageScreen> {
                   child: ListView(
                     children: [
                       if (filteredFriends.isNotEmpty) ...[
-                        const Padding(
+                        Padding(
                           padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
                           child: Text(
-                            'Friends',
+                            'Friends'.tr,
                             style: TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w700,
@@ -232,7 +209,7 @@ class _ForwardMessageScreenState extends State<ForwardMessageScreen> {
                           final isSelected = _selectedIds.contains(friend.uid);
                           return _ForwardTile(
                             name: friend.name,
-                            subtitle: friend.email,
+                            subtitle: friend.handle,
                             imageUrl: friend.profilePic,
                             isSelected: isSelected,
                             onTap: () => _toggleSelection(friend.uid, 'user'),
@@ -240,10 +217,10 @@ class _ForwardMessageScreenState extends State<ForwardMessageScreen> {
                         }),
                       ],
                       if (filteredGroups.isNotEmpty) ...[
-                        const Padding(
+                        Padding(
                           padding: EdgeInsets.fromLTRB(16, 12, 16, 4),
                           child: Text(
-                            'Groups',
+                            'Groups'.tr,
                             style: TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w700,
@@ -264,11 +241,11 @@ class _ForwardMessageScreenState extends State<ForwardMessageScreen> {
                         }),
                       ],
                       if (filteredFriends.isEmpty && filteredGroups.isEmpty)
-                        const Center(
+                        Center(
                           child: Padding(
                             padding: EdgeInsets.all(32),
                             child: Text(
-                              'No chats found.',
+                              'No chats found.'.tr,
                               style: TextStyle(color: AppColors.textSecondary),
                             ),
                           ),
@@ -301,50 +278,52 @@ class _ForwardTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      onTap: onTap,
-      leading: CircleAvatar(
-        radius: 24,
-        backgroundColor: AppColors.primary.withValues(alpha: 0.15),
-        backgroundImage: imageUrl.isNotEmpty
-            ? CachedNetworkImageProvider(imageUrl)
-            : null,
-        child: imageUrl.isEmpty
-            ? (isGroup
-                  ? Icon(Icons.group, color: AppColors.primary)
-                  : Text(
-                      name.isNotEmpty ? name[0].toUpperCase() : '?',
-                      style: const TextStyle(
-                        fontWeight: FontWeight.bold,
-                        color: AppColors.primary,
-                      ),
-                    ))
-            : null,
-      ),
-      title: Text(
-        name,
-        style: const TextStyle(fontWeight: FontWeight.w500, fontSize: 15),
-      ),
-      subtitle: Text(
-        subtitle,
-        style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
-      ),
-      trailing: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
-        width: 26,
-        height: 26,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: isSelected ? AppColors.primary : Colors.transparent,
-          border: Border.all(
-            color: isSelected ? AppColors.primary : AppColors.divider,
-            width: 2,
-          ),
+    return ListCard(
+      child: ListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        onTap: onTap,
+        leading: CircleAvatar(
+          radius: 24,
+          backgroundColor: AppColors.primary.withValues(alpha: 0.15),
+          backgroundImage: imageUrl.isNotEmpty
+              ? CachedNetworkImageProvider(imageUrl)
+              : null,
+          child: imageUrl.isEmpty
+              ? (isGroup
+                    ? Icon(Icons.group, color: AppColors.primary)
+                    : Text(
+                        name.isNotEmpty ? name[0].toUpperCase() : '?',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: AppColors.primary,
+                        ),
+                      ))
+              : null,
         ),
-        child: isSelected
-            ? const Icon(Icons.check, color: Colors.white, size: 16)
-            : null,
+        title: Text(
+          name,
+          style: const TextStyle(fontWeight: FontWeight.w500, fontSize: 15),
+        ),
+        subtitle: Text(
+          subtitle,
+          style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+        ),
+        trailing: AnimatedContainer(
+          duration: const Duration(milliseconds: 200),
+          width: 26,
+          height: 26,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: isSelected ? AppColors.primary : Colors.transparent,
+            border: Border.all(
+              color: isSelected ? AppColors.primary : AppColors.divider,
+              width: 2,
+            ),
+          ),
+          child: isSelected
+              ? const Icon(Icons.check, color: Colors.white, size: 16)
+              : null,
+        ),
       ),
     );
   }

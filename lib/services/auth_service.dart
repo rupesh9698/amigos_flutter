@@ -1,3 +1,5 @@
+import 'session_service.dart';
+import 'username_service.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
@@ -25,6 +27,15 @@ class AuthService {
       timeout: const Duration(seconds: 60),
       forceResendingToken: resendToken,
       verificationCompleted: verificationCompleted,
+      // verificationFailed: (FirebaseAuthException e) {
+      //   debugPrint('========== FIREBASE AUTH ERROR ==========');
+      //   debugPrint('Code: ${e.code}');
+      //   debugPrint('Message: ${e.message}');
+      //   debugPrint('Plugin: ${e.plugin}');
+      //   debugPrint('=========================================');
+      //
+      //   verificationFailed('${e.code}: ${e.message}');
+      // },
       verificationFailed: (FirebaseAuthException e) {
         verificationFailed(_handlePhoneError(e));
       },
@@ -33,46 +44,48 @@ class AuthService {
     );
   }
 
-  /// Verify OTP and sign in
-  Future<UserCredential> signInWithOtp({
-    required String verificationId,
-    required String otp,
-  }) async {
+  /// Redeem a phone credential (typed OTP or Android auto-verification) and
+  /// make sure the user's Firestore document exists.
+  Future<UserCredential> signInWithPhoneCredential(
+    PhoneAuthCredential credential,
+  ) async {
     try {
-      final credential = PhoneAuthProvider.credential(
-        verificationId: verificationId,
-        smsCode: otp,
-      );
       final userCredential = await _auth.signInWithCredential(credential);
-
-      // Create Firestore document if new user
-      if (userCredential.additionalUserInfo?.isNewUser == true) {
-        await _createNewUserDocument(userCredential.user!);
-      } else {
-        // Update online status for returning user
-        await _setOnlineStatus(userCredential.user!.uid, true);
-      }
-
+      await ensureUserDocument();
       return userCredential;
     } on FirebaseAuthException catch (e) {
       throw _handlePhoneError(e);
     }
   }
 
-  /// Create initial user document for new phone auth user
-  Future<void> _createNewUserDocument(User user) async {
-    await _firestore.collection('users').doc(user.uid).set({
-      'email': '',
-      'name': '',
-      'phone': user.phoneNumber ?? '',
-      'profilePic': '',
-      'online': true,
-      'lastSeen': FieldValue.serverTimestamp(),
-      'fcmToken': '',
-      'publicKey': '',
-      'createdAt': FieldValue.serverTimestamp(),
-      'profileComplete': false,
-    });
+  /// Creates the user document on first login (or if it went missing) and
+  /// marks a returning user online. Safe to call repeatedly.
+  Future<void> ensureUserDocument() async {
+    final user = currentUser;
+    if (user == null) return;
+    try {
+      final ref = _firestore.collection('users').doc(user.uid);
+      final doc = await ref.get();
+      if (!doc.exists) {
+        await ref.set({
+          'name': '',
+          'username': '',
+          if ((user.phoneNumber ?? '').isNotEmpty)
+            'phoneHash': UsernameService.phoneHash(user.phoneNumber!),
+          'profilePic': '',
+          'online': true,
+          'lastSeen': FieldValue.serverTimestamp(),
+          'fcmToken': '',
+          'publicKey': '',
+          'createdAt': FieldValue.serverTimestamp(),
+          'profileComplete': false,
+        });
+      } else {
+        await _setOnlineStatus(user.uid, true);
+      }
+    } catch (_) {
+      // Offline / transient: AuthWrapper re-checks the profile on next launch.
+    }
   }
 
   /// Check if user profile is complete
@@ -83,12 +96,18 @@ class AuthService {
         .doc(currentUser!.uid)
         .get();
     if (!doc.exists) return false;
-    return doc.data()?['profileComplete'] ?? false;
+    return doc.data()?['profileComplete'] == true;
   }
 
   /// Sign out
-  Future<void> signOut() async {
-    if (currentUser != null) {
+  ///
+  /// [replaced]: another phone signed in to this account. The profile then
+  /// belongs to that phone (its push token, its online state), so nothing
+  /// is written to it.
+  Future<void> signOut({bool replaced = false}) async {
+    final uid = currentUser?.uid;
+    if (uid != null) await SessionService.forget(uid);
+    if (currentUser != null && !replaced) {
       try {
         // Clear FCM token so no notifications after logout
         await _firestore.collection('users').doc(currentUser!.uid).update({
@@ -98,8 +117,10 @@ class AuthService {
         });
       } catch (_) {}
     }
-    await FirebaseMessaging.instance
-        .deleteToken(); // invalidate token on device
+    try {
+      // Invalidate the push token on this device.
+      await FirebaseMessaging.instance.deleteToken();
+    } catch (_) {}
     await _auth.signOut();
   }
 
@@ -110,12 +131,6 @@ class AuthService {
         'lastSeen': FieldValue.serverTimestamp(),
       });
     } catch (_) {}
-  }
-
-  Future<void> setupForDebug() async {
-    await FirebaseAuth.instance.setSettings(
-      appVerificationDisabledForTesting: true,
-    );
   }
 
   String _handlePhoneError(FirebaseAuthException e) {
@@ -131,7 +146,15 @@ class AuthService {
       case 'quota-exceeded':
         return 'SMS quota exceeded. Please try again later.';
       case 'session-expired':
+        return 'This code was already used or has expired. Tap Resend OTP.';
+      case 'invalid-verification-id':
+      case 'missing-verification-id':
         return 'Session expired. Please request a new OTP.';
+      case 'missing-client-identifier':
+      case 'app-not-authorized':
+      case 'invalid-app-credential':
+        return 'This build is not authorised for phone sign-in. '
+            'Add its SHA-1/SHA-256 in the Firebase console.';
       case 'network-request-failed':
         return 'Network error. Check your internet connection.';
       default:

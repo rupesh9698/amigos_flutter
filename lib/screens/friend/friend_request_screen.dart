@@ -1,3 +1,5 @@
+import '../../widgets/common/list_card.dart';
+import 'package:amigos/l10n/l10n.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -30,7 +32,7 @@ class _FriendRequestScreenState extends State<FriendRequestScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: const Text('Friend request accepted!'),
+            content: Text('Friend request accepted!'.tr),
             backgroundColor: AppColors.online,
             behavior: SnackBarBehavior.floating,
             shape: RoundedRectangleBorder(
@@ -60,7 +62,7 @@ class _FriendRequestScreenState extends State<FriendRequestScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Friend Requests')),
+      appBar: AppBar(title: Text('Friend Requests'.tr)),
       body: StreamBuilder<List<FriendRequestModel>>(
         stream: _firestoreService.streamReceivedRequests(_currentUid),
         builder: (context, snapshot) {
@@ -81,8 +83,8 @@ class _FriendRequestScreenState extends State<FriendRequestScreen> {
                     color: AppColors.textSecondary.withValues(alpha: 0.5),
                   ),
                   const SizedBox(height: 16),
-                  const Text(
-                    'No Pending Requests',
+                  Text(
+                    'No Pending Requests'.tr,
                     style: TextStyle(
                       fontSize: 18,
                       fontWeight: FontWeight.w600,
@@ -90,8 +92,9 @@ class _FriendRequestScreenState extends State<FriendRequestScreen> {
                     ),
                   ),
                   const SizedBox(height: 8),
-                  const Text(
-                    'When someone sends you a friend\nrequest it will appear here.',
+                  Text(
+                    'When someone sends you a friend\nrequest it will appear here.'
+                        .tr,
                     textAlign: TextAlign.center,
                     style: TextStyle(color: AppColors.textSecondary),
                   ),
@@ -103,7 +106,7 @@ class _FriendRequestScreenState extends State<FriendRequestScreen> {
           return ListView.separated(
             padding: const EdgeInsets.symmetric(vertical: 8),
             itemCount: requests.length,
-            separatorBuilder: (_, _) => const Divider(height: 1, indent: 80),
+            separatorBuilder: (_, _) => const SizedBox.shrink(),
             itemBuilder: (context, index) {
               final request = requests[index];
               final isProcessing = _processingIds.contains(request.id);
@@ -113,82 +116,83 @@ class _FriendRequestScreenState extends State<FriendRequestScreen> {
                 builder: (context, userSnap) {
                   final user = userSnap.data;
 
-                  return ListTile(
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 6,
-                    ),
-                    leading: CircleAvatar(
-                      radius: 28,
-                      backgroundColor: AppColors.primary.withValues(
-                        alpha: 0.15,
+                  return ListCard(
+                    child: ListTile(
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 6,
                       ),
-                      backgroundImage: (user?.profilePic.isNotEmpty ?? false)
-                          ? CachedNetworkImageProvider(user!.profilePic)
-                          : null,
-                      child: (user?.profilePic.isEmpty ?? true)
-                          ? Text(
-                              user?.name.isNotEmpty == true
-                                  ? user!.name[0].toUpperCase()
-                                  : '?',
-                              style: const TextStyle(
-                                fontSize: 20,
-                                fontWeight: FontWeight.bold,
-                                color: AppColors.primary,
-                              ),
+                      leading: CircleAvatar(
+                        radius: 28,
+                        backgroundColor: AppColors.primary.withValues(
+                          alpha: 0.15,
+                        ),
+                        backgroundImage: (user?.profilePic.isNotEmpty ?? false)
+                            ? CachedNetworkImageProvider(user!.profilePic)
+                            : null,
+                        child: (user?.profilePic.isEmpty ?? true)
+                            ? Text(
+                                user?.name.isNotEmpty == true
+                                    ? user!.name[0].toUpperCase()
+                                    : '?',
+                                style: const TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.bold,
+                                  color: AppColors.primary,
+                                ),
+                              )
+                            : null,
+                      ),
+                      title: Text(
+                        user?.name ?? 'Loading...'.tr,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 15,
+                        ),
+                      ),
+                      subtitle: Text(
+                        user?.handle ?? '',
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                      trailing: isProcessing
+                          ? const SizedBox(
+                              width: 24,
+                              height: 24,
+                              child: CircularProgressIndicator(strokeWidth: 2),
                             )
-                          : null,
-                    ),
-                    title: Text(
-                      user?.name ?? 'Loading...',
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w600,
-                        fontSize: 15,
-                      ),
-                    ),
-                    subtitle: Text(
-                      user?.email ?? '',
-                      style: const TextStyle(
-                        fontSize: 13,
-                        color: AppColors.textSecondary,
-                      ),
-                    ),
-                    trailing: isProcessing
-                        ? const SizedBox(
-                            width: 24,
-                            height: 24,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              // Reject button
-                              IconButton(
-                                onPressed: () => _reject(request),
-                                icon: const Icon(Icons.close),
-                                style: IconButton.styleFrom(
-                                  backgroundColor: AppColors.error.withValues(
-                                    alpha: 0.1,
+                          : Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                // Reject button
+                                IconButton(
+                                  onPressed: () => _reject(request),
+                                  icon: const Icon(Icons.close),
+                                  style: IconButton.styleFrom(
+                                    backgroundColor: AppColors.error.withValues(
+                                      alpha: 0.1,
+                                    ),
+                                    foregroundColor: AppColors.error,
                                   ),
-                                  foregroundColor: AppColors.error,
+                                  tooltip: 'Reject'.tr,
                                 ),
-                                tooltip: 'Reject',
-                              ),
-                              const SizedBox(width: 8),
-                              // Accept button
-                              IconButton(
-                                onPressed: () => _accept(request),
-                                icon: const Icon(Icons.check),
-                                style: IconButton.styleFrom(
-                                  backgroundColor: AppColors.online.withValues(
-                                    alpha: 0.1,
+                                const SizedBox(width: 8),
+                                // Accept button
+                                IconButton(
+                                  onPressed: () => _accept(request),
+                                  icon: const Icon(Icons.check),
+                                  style: IconButton.styleFrom(
+                                    backgroundColor: AppColors.online
+                                        .withValues(alpha: 0.1),
+                                    foregroundColor: AppColors.online,
                                   ),
-                                  foregroundColor: AppColors.online,
+                                  tooltip: 'Accept'.tr,
                                 ),
-                                tooltip: 'Accept',
-                              ),
-                            ],
-                          ),
+                              ],
+                            ),
+                    ),
                   );
                 },
               );
