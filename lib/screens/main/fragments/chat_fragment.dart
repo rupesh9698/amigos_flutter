@@ -19,9 +19,11 @@ import '../../../models/message_model.dart';
 import '../../../models/user_model.dart';
 import '../../../services/app_lock.dart';
 import '../../../services/app_settings.dart';
+import '../../chat/chat_folder_screen.dart';
 import '../../../services/chat_repository.dart';
 import '../../../services/firestore_service.dart';
 import '../../../services/user_cache.dart';
+import '../../../services/notification_service.dart';
 import '../../../widgets/chat/conversation_tile.dart';
 import '../../../widgets/chat/image_preview_dialog.dart';
 import '../../../widgets/common/animations.dart';
@@ -58,14 +60,22 @@ class _Conv {
   bool get isGroup => group != null;
   String get id => chat?.id ?? group!.id;
   DateTime get time =>
-      (isGroup ? group!.lastMessageTime : chat!.lastMessageTime) ??
+      (isGroup
+          // A group you left sits where you left it.
+          ? (group!.exitOf(_myUid)?.time ?? group!.lastMessageTime)
+          : chat!.lastMessageTime) ??
       DateTime.fromMillisecondsSinceEpoch(0);
+
+  static String get _myUid => FirebaseAuth.instance.currentUser?.uid ?? '';
 }
 
 enum _Filter { all, unread, favourites, groups }
 
 class ChatFragmentState extends State<ChatFragment> {
   _Filter _filter = _Filter.all;
+
+  /// The user's own folder shown instead of [_filter] (null: none).
+  String? _folder;
 
   /// Messages matching the search, from every chat on this phone.
   List<MessageModel> _messageHits = const [];
@@ -76,13 +86,19 @@ class ChatFragmentState extends State<ChatFragment> {
 
   StreamSubscription<List<ChatModel>>? _chatsSub;
   StreamSubscription<List<GroupModel>>? _groupsSub;
+  StreamSubscription<List<GroupModel>>? _pastGroupsSub;
 
   /// Live stories of the people in the chat list, by person.
   StreamSubscription<List<PostModel>>? _storiesSub;
   Map<String, List<PostModel>> _stories = const {};
   Set<String> _storyPeople = const {};
   List<ChatModel>? _chats;
+
+  /// Groups in the list: the ones you are in, then the ones you left or
+  /// were removed from (read-only), minus those deleted from this phone.
   List<GroupModel>? _groups;
+  List<GroupModel>? _memberGroups;
+  List<GroupModel> _pastGroups = const [];
   Object? _error;
 
   /// Profiles of the people in the chat list, for searching by name.
@@ -94,11 +110,6 @@ class ChatFragmentState extends State<ChatFragment> {
   final Set<String> _selectedIds = {};
   bool get _isSelecting => _selectedIds.isNotEmpty;
   bool get _special => widget.archivedOnly || widget.lockedOnly;
-
-  /// True when a group is among the selected rows (groups cannot be deleted
-  /// from the list, only left from their info screen).
-  bool get selectionHasGroup =>
-      _groups?.any((g) => _selectedIds.contains(g.id)) ?? false;
 
   @override
   void initState() {
@@ -112,9 +123,61 @@ class ChatFragmentState extends State<ChatFragment> {
       _watchStories(list);
     }, onError: _onError);
     _groupsSub = _firestoreService.streamUserGroups(_currentUid).listen((list) {
-      if (mounted) setState(() => _groups = list);
+      _memberGroups = list;
+      _mergeGroups();
     }, onError: _onError);
+    _pastGroupsSub = _firestoreService.streamPastGroups(_currentUid).listen((
+      list,
+    ) {
+      final before = {for (final g in _pastGroups) g.id};
+      for (final g in list) {
+        // Just removed: what it had shown in the notification shade goes.
+        if (!before.contains(g.id)) {
+          NotificationService.instance
+              .clearConversationNotifications(g.id)
+              .ignore();
+        }
+      }
+      _pastGroups = list;
+      _mergeGroups();
+    }, onError: (Object e) => debugPrint('past groups: $e'));
+    AppSettings.instance.addListener(_mergeGroups);
   }
+
+  void _mergeGroups() {
+    final members = _memberGroups;
+    if (members == null || !mounted) return;
+    final ids = {for (final g in members) g.id};
+    final cleared = AppSettings.instance.clearedGroups;
+    // Deleted from the list: hidden until something newer happens in it.
+    bool shown(GroupModel g) {
+      final at = cleared[g.id];
+      return at == null || g.lastActivityFor(_currentUid) > at;
+    }
+
+    final merged = [
+      for (final g in members)
+        if (shown(g)) g,
+      for (final g in _pastGroups)
+        if (!ids.contains(g.id) && shown(g)) g,
+    ];
+    final now = _groups;
+    if (now != null &&
+        identical(members, _lastMembers) &&
+        identical(_pastGroups, _lastPast) &&
+        now.length == merged.length &&
+        [
+          for (var i = 0; i < now.length; i++) now[i].id == merged[i].id,
+        ].every((same) => same)) {
+      return;
+    }
+    _lastMembers = members;
+    _lastPast = _pastGroups;
+    setState(() => _groups = merged);
+  }
+
+  List<GroupModel>? _lastMembers;
+  List<GroupModel>? _lastPast;
 
   /// Follows the stories of everyone this user chats with one-to-one.
   void _watchStories(List<ChatModel> chats) {
@@ -178,6 +241,8 @@ class ChatFragmentState extends State<ChatFragment> {
   void dispose() {
     _chatsSub?.cancel();
     _groupsSub?.cancel();
+    _pastGroupsSub?.cancel();
+    AppSettings.instance.removeListener(_mergeGroups);
     _storiesSub?.cancel();
     StoryService.instance.seenIds.removeListener(_onSeenChanged);
     _search.dispose();
@@ -258,20 +323,41 @@ class ChatFragmentState extends State<ChatFragment> {
     }
   }
 
-  // Called by MainScreen delete button (1:1 chats only).
+  // Called by MainScreen's delete button: chats and groups, from this
+  // phone only.
   Future<void> deleteSelected(Set<String> ids) async {
     final chatIds = ids
         .where((id) => _chats?.any((c) => c.id == id) ?? false)
         .toSet();
-    if (chatIds.isEmpty) return;
-    final count = chatIds.length;
+    final groups = [
+      for (final g in _groups ?? const <GroupModel>[])
+        if (ids.contains(g.id)) g,
+    ];
+    final count = chatIds.length + groups.length;
+    if (count == 0) return;
+    final inGroups = groups.any((g) => g.isMember(_currentUid));
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Delete $count chat${count > 1 ? 's' : ''}?'),
-        content: const Text(
-          'The messages are removed from this phone. '
-          'The other person keeps their copy.',
+        title: Text(
+          count == 1
+              ? (groups.isEmpty
+                    ? 'Delete this chat?'.tr
+                    : 'Delete this group?'.tr)
+              : 'Delete $count chats?',
+        ),
+        content: Text(
+          inGroups
+              ? "The messages are deleted from this phone. You stay in the group: "
+                        "a new message brings it back to your chats."
+                    .tr
+              : groups.isNotEmpty && chatIds.isEmpty
+              ? 'The messages are deleted from this phone. The group goes on '
+                        'for its members.'
+                    .tr
+              : 'The messages are removed from this phone. '
+                        'The other person keeps their copy.'
+                    .tr,
         ),
         actions: [
           TextButton(
@@ -297,11 +383,20 @@ class ChatFragmentState extends State<ChatFragment> {
         await AppSettings.instance.setDraft(chatId, '');
       } catch (_) {}
     }
+    for (final g in groups) {
+      try {
+        await _firestoreService.deleteGroupForMe(g, _currentUid);
+        await AppSettings.instance.setArchived(g.id, false);
+        await AppSettings.instance.setDraft(g.id, '');
+      } catch (_) {}
+    }
     if (mounted) clearSelection();
   }
 
   MessageStatus? _lastStatus(ChatModel chat, String otherUid) {
-    if (chat.lastMessageSenderId != _currentUid || chat.lastMessage.isEmpty) {
+    if (chat.lastMessageSenderId != _currentUid ||
+        chat.lastMessage.isEmpty ||
+        chat.isSelf) {
       return null;
     }
     final ts = chat.lastMessageClientTs;
@@ -393,9 +488,8 @@ class ChatFragmentState extends State<ChatFragment> {
 
   List<_Conv> _visible(AppSettings settings) {
     final all = <_Conv>[
-      for (final c in _chats ?? const <ChatModel>[])
-        if (!settings.blocked.contains(c.otherUserId(_currentUid)))
-          _Conv.chat(c),
+      // Blocked people's chats stay (read-only), like after "Remove friend".
+      for (final c in _chats ?? const <ChatModel>[]) _Conv.chat(c),
       for (final g in _groups ?? const <GroupModel>[]) _Conv.group(g),
     ]..sort((a, b) => b.time.compareTo(a.time));
 
@@ -415,7 +509,12 @@ class ChatFragmentState extends State<ChatFragment> {
       ];
     }
 
-    if (!_special) {
+    final folder = _folder == null
+        ? null
+        : settings.folders.where((f) => f.id == _folder).firstOrNull;
+    if (!_special && folder != null) {
+      list = list.where((c) => folder.chats.contains(c.id));
+    } else if (!_special) {
       list = switch (_filter) {
         _Filter.all => list,
         _Filter.unread => list.where((c) => _unread(c) > 0),
@@ -482,15 +581,39 @@ class ChatFragmentState extends State<ChatFragment> {
           1,
     ].length;
 
-    Widget chip(_Filter f, String label, {int count = 0}) {
-      final on = _filter == f;
+    // The chosen folder was deleted: back to All.
+    if (_folder != null && !settings.folders.any((f) => f.id == _folder)) {
+      _folder = null;
+    }
+
+    Widget chip(
+      _Filter? f,
+      String label, {
+      int count = 0,
+      ChatFolder? folder,
+      VoidCallback? onTap,
+    }) {
+      final on = folder != null
+          ? _folder == folder.id
+          : f != null && _folder == null && _filter == f;
       return Padding(
         padding: const EdgeInsets.only(right: 8),
         child: PressableScale(
           onTap: () {
             HapticFeedback.selectionClick();
-            setState(() => _filter = f);
+            if (onTap != null) return onTap();
+            setState(() {
+              _folder = folder?.id;
+              if (f != null) _filter = f;
+            });
           },
+          onLongPress: folder == null
+              ? null
+              : () => editChatFolder(
+                  context,
+                  folder: folder,
+                  choices: _folderChoices(settings),
+                ),
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 180),
             padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 7),
@@ -542,19 +665,72 @@ class ChatFragmentState extends State<ChatFragment> {
           chip(_Filter.unread, 'Unread'.tr, count: unread),
           chip(_Filter.favourites, 'Favourites'.tr),
           chip(_Filter.groups, 'Groups'.tr),
+          for (final folder in settings.folders)
+            chip(
+              null,
+              folder.name,
+              folder: folder,
+              count: _folderUnread(folder, settings),
+            ),
+          chip(
+            null,
+            settings.folders.isEmpty ? '+ ${'Folder'.tr}' : '+',
+            onTap: () =>
+                editChatFolder(context, choices: _folderChoices(settings)),
+          ),
         ],
       ),
     );
   }
 
+  /// Every chat and group not locked, for picking a folder's chats.
+  List<FolderChoice> _folderChoices(AppSettings settings) {
+    final all = [
+      for (final c in _chats ?? const <ChatModel>[]) _Conv.chat(c),
+      for (final g in _groups ?? const <GroupModel>[]) _Conv.group(g),
+    ]..sort((a, b) => b.time.compareTo(a.time));
+    return [
+      for (final c in all)
+        if (!settings.locked.contains(c.id))
+          c.isGroup
+              ? FolderChoice(
+                  id: c.id,
+                  isGroup: true,
+                  name: c.group!.name,
+                  image: c.group!.image,
+                )
+              : FolderChoice(
+                  id: c.id,
+                  isGroup: false,
+                  peerUid: c.chat!.otherUserId(_currentUid),
+                ),
+    ];
+  }
+
+  /// Chats with unread messages in [folder].
+  int _folderUnread(ChatFolder folder, AppSettings settings) => [
+    for (final c in _chats ?? const <ChatModel>[])
+      if (folder.chats.contains(c.id) &&
+          !settings.locked.contains(c.id) &&
+          c.getUnreadCount(_currentUid) > 0)
+        1,
+    for (final g in _groups ?? const <GroupModel>[])
+      if (folder.chats.contains(g.id) &&
+          !settings.locked.contains(g.id) &&
+          g.getUnreadCount(_currentUid) > 0)
+        1,
+  ].length;
+
   /// Rows at the top of the list leading to archived and locked chats.
   List<Widget> _folders(AppSettings settings) {
-    if (_special || _query.trim().isNotEmpty || _filter != _Filter.all) {
+    if (_special ||
+        _query.trim().isNotEmpty ||
+        _filter != _Filter.all ||
+        _folder != null) {
       return const [];
     }
     final ids = {
-      for (final c in _chats ?? const <ChatModel>[])
-        if (!settings.blocked.contains(c.otherUserId(_currentUid))) c.id,
+      for (final c in _chats ?? const <ChatModel>[]) c.id,
       for (final g in _groups ?? const <GroupModel>[]) g.id,
     };
     final locked = ids.where(settings.locked.contains).length;
@@ -685,6 +861,13 @@ class ChatFragmentState extends State<ChatFragment> {
           message: 'Try a different word.'.tr,
         );
       }
+      if (!_special && _folder != null) {
+        return EmptyState(
+          icon: Icons.folder_open_rounded,
+          title: 'No chats in this folder'.tr,
+          message: 'Long-press the folder tab to add chats.'.tr,
+        );
+      }
       if (!_special && _filter != _Filter.all) {
         return EmptyState(
           icon: switch (_filter) {
@@ -775,7 +958,9 @@ class ChatFragmentState extends State<ChatFragment> {
       builder: (context, user) => LatestMessageBuilder(
         convId: chat.id,
         builder: (context, latest) => ConversationTile(
-          title: user?.name ?? '',
+          title: chat.isSelf
+              ? '${user?.name ?? ''} (${'You'.tr})'
+              : user?.name ?? '',
           imageUrl: user?.profilePic,
           online: user?.online,
           storyRing: _ringFor(otherUid, StoryService.instance.seenIds.value),
@@ -812,7 +997,54 @@ class ChatFragmentState extends State<ChatFragment> {
     );
   }
 
+  /// "You left", "Asha removed you": the last line of a group you are out of.
+  String _exitLine(GroupEvent exit) {
+    if (exit.type == 'left') return 'You left'.tr;
+    if (exit.by.isEmpty || exit.by == _currentUid) {
+      return 'You were removed'.tr;
+    }
+    final name = UserCache.instance.peek(exit.by)?.name;
+    return name == null || name.isEmpty
+        ? 'You were removed'.tr
+        : '{name} removed you'.tr.replaceAll('{name}', name);
+  }
+
   Widget _groupTile(GroupModel group, AppSettings settings) {
+    final exit = group.exitOf(_currentUid);
+    if (exit != null) {
+      if (exit.by.isNotEmpty && UserCache.instance.peek(exit.by) == null) {
+        UserCache.instance.get(exit.by).then((_) {
+          if (mounted) setState(() {});
+        });
+      }
+      return ConversationTile(
+        title: group.name,
+        imageUrl: group.image,
+        fallbackIcon: Icons.groups_rounded,
+        preview: _exitLine(exit),
+        time: exit.time,
+        unread: 0,
+        selected: _selectedIds.contains(group.id),
+        pinned: settings.pinned.contains(group.id),
+        muted: settings.muted.contains(group.id),
+        draft: '',
+        onAvatarTap: group.image.isNotEmpty && !_isSelecting
+            ? () => _previewImage(group.image)
+            : null,
+        onLongPress: () => _onLongPress(
+          group.id,
+          group.name,
+          onDelete: () => deleteSelected({group.id}),
+        ),
+        onTap: () {
+          if (_isSelecting) {
+            _toggleSelect(group.id);
+          } else {
+            TwoPane.openChat(context, AppRoutes.groupChat, group.id);
+          }
+        },
+      );
+    }
     return LatestMessageBuilder(
       convId: group.id,
       builder: (context, latest) => ConversationTile(
@@ -820,7 +1052,9 @@ class ChatFragmentState extends State<ChatFragment> {
         imageUrl: group.image,
         fallbackIcon: Icons.groups_rounded,
         preview: group.lastMessage.isEmpty
-            ? '${group.members.length} members'
+            ? group.members.length == 1
+                  ? '1 member'
+                  : '${group.members.length} members'
             : (latest?.preview ?? '🔒 Encrypted message'),
         time: group.lastMessage.isEmpty ? null : group.lastMessageTime,
         unread: group.getUnreadCount(_currentUid),
@@ -831,7 +1065,11 @@ class ChatFragmentState extends State<ChatFragment> {
         onAvatarTap: group.image.isNotEmpty && !_isSelecting
             ? () => _previewImage(group.image)
             : null,
-        onLongPress: () => _onLongPress(group.id, group.name),
+        onLongPress: () => _onLongPress(
+          group.id,
+          group.name,
+          onDelete: () => deleteSelected({group.id}),
+        ),
         onTap: () {
           if (_isSelecting) {
             _toggleSelect(group.id);
@@ -846,6 +1084,8 @@ class ChatFragmentState extends State<ChatFragment> {
 
 /// Opens the locked-chats folder after the user proves it is them.
 Future<void> openLockedChats(BuildContext context) async {
+  if (!await AppLock.requireScreenLock(context)) return;
+  if (!context.mounted) return;
   final ok = await AppLock.authenticate('Unlock your locked chats'.tr);
   if (ok && context.mounted) {
     Navigator.pushNamed(context, AppRoutes.lockedChats);

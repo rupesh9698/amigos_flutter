@@ -1,7 +1,7 @@
+import 'animations.dart';
 import 'list_card.dart';
 import 'package:amigos/l10n/l10n.dart';
 import 'package:flutter/material.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import '../../config/app_colors.dart';
 import '../../models/user_model.dart';
 import '../chat/image_preview_dialog.dart';
@@ -51,22 +51,10 @@ class UserListTile extends StatelessWidget {
                       ),
                     )
                   : null,
-              child: CircleAvatar(
+              child: AppAvatar(
+                imageUrl: user.profilePic,
+                name: user.name,
                 radius: 26,
-                backgroundColor: AppColors.primary.withValues(alpha: 0.15),
-                backgroundImage: user.profilePic.isNotEmpty
-                    ? CachedNetworkImageProvider(user.profilePic)
-                    : null,
-                child: user.profilePic.isEmpty
-                    ? Text(
-                        user.name.isNotEmpty ? user.name[0].toUpperCase() : '?',
-                        style: const TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.primary,
-                        ),
-                      )
-                    : null,
               ),
             ),
 

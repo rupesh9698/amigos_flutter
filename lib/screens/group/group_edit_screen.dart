@@ -1,9 +1,9 @@
+import '../../services/secure_media.dart';
 import 'package:amigos/l10n/l10n.dart';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:image_cropper/image_cropper.dart';
-import 'package:cached_network_image/cached_network_image.dart';
+import '../../screens/shared/image_crop_screen.dart';
 import '../../config/app_colors.dart';
 import '../../models/group_model.dart';
 import '../../services/firestore_service.dart';
@@ -56,19 +56,13 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
       );
       if (picked == null) return;
 
-      final cropped = await ImageCropper().cropImage(
-        sourcePath: picked.path,
-        aspectRatio: const CropAspectRatio(ratioX: 1, ratioY: 1),
-        uiSettings: [
-          AndroidUiSettings(
-            toolbarTitle: 'Crop Group Photo'.tr,
-            toolbarColor: AppColors.primary,
-            toolbarWidgetColor: Colors.white,
-            activeControlsWidgetColor: AppColors.primary,
-            cropStyle: CropStyle.circle,
-            lockAspectRatio: true,
-          ),
-        ],
+      if (!mounted) return;
+      final cropped = await cropImage(
+        context,
+        path: picked.path,
+        aspect: 1,
+        circle: true,
+        title: 'Crop Group Photo'.tr,
       );
 
       if (cropped != null) {
@@ -135,6 +129,10 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
   }
 
   Future<void> _handleSave() async {
+    // A second tap that lands before the button shows its spinner would run
+    // the whole save again: two uploads, and each one's clean-up deleting
+    // the other's photo; two pops closing the screen underneath as well.
+    if (_isLoading) return;
     if (_nameController.text.trim().isEmpty) {
       _showSnack('Group name cannot be empty.'.tr);
       return;
@@ -230,7 +228,7 @@ class _GroupEditScreenState extends State<GroupEditScreen> {
                           backgroundImage: _newImage != null
                               ? FileImage(_newImage!) as ImageProvider
                               : (_group.image.isNotEmpty
-                                    ? CachedNetworkImageProvider(_group.image)
+                                    ? SecureMedia.image(_group.image)
                                     : null),
                           child: (_newImage == null && _group.image.isEmpty)
                               ? Text(

@@ -26,4 +26,8 @@ android {
 
 dependencies {
     implementation("androidx.core:core:1.19.0")
+    // Video trim / crop / rotate before sending (hardware encoding).
+    implementation("androidx.media3:media3-transformer:1.6.0")
+    implementation("androidx.media3:media3-effect:1.6.0")
+    implementation("androidx.media3:media3-common:1.6.0")
 }

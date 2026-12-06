@@ -8,6 +8,26 @@
     </queries>
 
     <application>
+        <!-- "Share → Amigos" from other apps: copies what was shared and
+             opens Amigos, where the user picks chats, groups or the story. -->
+        <activity
+            android:name="com.chat.amigos.nativehelpers.ShareActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
         <!-- Shares single files with other apps: a photo shown inside a
              chat notification, or a document opened in another app. Only
              the app's own media / cache / files folders are reachable, and

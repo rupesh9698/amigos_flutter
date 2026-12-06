@@ -5,22 +5,33 @@ class AppColors {
   /// colours below that depend on it are getters, so they follow it.
   static bool dark = false;
 
-  // Brand
-  static const Color primary = Color(0xFF6C63FF);
-  static const Color primaryDark = Color(0xFF4B44CC);
-  static const Color primaryLight = Color(0xFF9D97FF);
-  static const Color secondary = Color(0xFF03DAC6);
-  static const Color accent = Color(0xFFFF7AA2);
+  // ── The three colours of the app ──────────────────────────────────────
+  // Everything below is made from these (plus red / green, kept only where
+  // they carry meaning: errors, decline / accept, online).
+
+  /// Ink: a deep blue-black for text, dark surfaces and calls.
+  static const Color ink = Color(0xFF14161E);
+
+  /// Indigo: the one accent (buttons, selection, sent bubbles).
+  static const Color primary = Color(0xFF5B5BD6);
+
+  /// Mist: a soft, cool off-white for light backgrounds.
+  static const Color mist = Color(0xFFF4F4F8);
+
+  // Tones of the accent.
+  static const Color primaryDark = Color(0xFF4545B8);
+  static const Color primaryLight = Color(0xFF8B8BEA);
+  static const Color secondary = primary;
+  static const Color accent = primaryLight;
 
   // Surfaces
-  static Color get background =>
-      dark ? const Color(0xFF12111C) : const Color(0xFFF6F5FB);
+  static Color get background => dark ? ink : mist;
   static Color get surface =>
-      dark ? const Color(0xFF1D1C2B) : const Color(0xFFFFFFFF);
+      dark ? const Color(0xFF1D2029) : const Color(0xFFFFFFFF);
   static Color get surfaceTint =>
-      dark ? const Color(0xFF2A2840) : const Color(0xFFF1EFFF);
+      dark ? const Color(0xFF272A36) : const Color(0xFFEDEDF6);
   static Color get chatBackground =>
-      dark ? const Color(0xFF0E0D17) : const Color(0xFFF0EDFA);
+      dark ? const Color(0xFF0F1117) : const Color(0xFFEEEEF4);
 
   /// Top bars blend into the page (modern, calmer); the brand colour is
   /// kept for accents, buttons and the selection bar.
@@ -30,8 +41,7 @@ class AppColors {
   static Color get onAppBar => textPrimary;
 
   /// Snack bars and other "inverse" surfaces.
-  static Color get inverseSurface =>
-      dark ? const Color(0xFF3A3852) : const Color(0xFF1B1B2F);
+  static Color get inverseSurface => dark ? const Color(0xFF363A48) : ink;
 
   // Feedback
   static const Color error = Color(0xFFD93654);
@@ -39,34 +49,36 @@ class AppColors {
   static const Color warning = Color(0xFFF5A524);
 
   // Text
-  static Color get textPrimary =>
-      dark ? const Color(0xFFEDECF7) : const Color(0xFF1B1B2F);
+  static Color get textPrimary => dark ? const Color(0xFFECEDF3) : ink;
   static Color get textSecondary =>
-      dark ? const Color(0xFFA3A2B8) : const Color(0xFF6E6E85);
+      dark ? const Color(0xFF9A9DAD) : const Color(0xFF6B6E7E);
   static Color get divider =>
-      dark ? const Color(0xFF34324A) : const Color(0xFFE2E0EE);
+      dark ? const Color(0xFF2E3140) : const Color(0xFFE3E4EC);
 
   // Presence
   static const Color online = Color(0xFF22B573);
   static Color get offline =>
-      dark ? const Color(0xFF5E5D70) : const Color(0xFFB4B3C2);
+      dark ? const Color(0xFF5C5F6E) : const Color(0xFFB3B5C2);
 
   // Chat
-  static const Color chatBubbleSent = Color(0xFF6C63FF);
+  static const Color chatBubbleSent = primary;
   static Color get chatBubbleReceived =>
-      dark ? const Color(0xFF262437) : const Color(0xFFFFFFFF);
-  static const Color readTick = Color(0xFF7FE3FF);
+      dark ? const Color(0xFF232632) : const Color(0xFFFFFFFF);
+  static const Color readTick = Color(0xFFBFD4FF);
 
   // Calls
-  static const Color callBackgroundTop = Color(0xFF1B1840);
-  static const Color callBackgroundBottom = Color(0xFF0D0C1F);
+  static const Color callBackgroundTop = Color(0xFF1E2130);
+  static const Color callBackgroundBottom = Color(0xFF0B0C11);
+
+  /// Sheets and panels shown over a call.
+  static const Color callPanel = Color(0xFF1D2029);
   static const Color callAccept = Color(0xFF22C55E);
   static const Color callDecline = Color(0xFFEF4444);
 
   static const LinearGradient brandGradient = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
-    colors: [Color(0xFF7B73FF), Color(0xFF5A52E0)],
+    colors: [Color(0xFF6767DE), primaryDark],
   );
 
   static const LinearGradient callGradient = LinearGradient(

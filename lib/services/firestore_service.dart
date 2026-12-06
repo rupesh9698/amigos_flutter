@@ -1,6 +1,10 @@
+import 'live_query.dart';
+import 'secure_media.dart';
 import 'app_settings.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
+import 'package:rxdart/rxdart.dart';
 import '../models/friend_request_model.dart';
 import '../models/user_model.dart';
 import '../models/chat_model.dart';
@@ -9,6 +13,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import '../models/notification_model.dart';
 import 'chat_repository.dart';
+import 'notification_service.dart';
 import 'user_cache.dart';
 
 class FirestoreService {
@@ -23,7 +28,7 @@ class FirestoreService {
 
   /// Stream a user document (live updates)
   Stream<UserModel?> streamUser(String uid) {
-    return _db.collection('users').doc(uid).snapshots().map((snap) {
+    return _db.collection('users').doc(uid).live().map((snap) {
       if (!snap.exists || snap.data() == null) return null;
       final user = UserModel.fromMap(snap.data()!, uid);
       UserCache.instance.put(user);
@@ -33,7 +38,10 @@ class FirestoreService {
 
   /// Update profile picture URL
   Future<void> updateProfilePicture(String uid, String url) async {
-    await _db.collection('users').doc(uid).update({'profilePic': url});
+    await _db
+        .collection('users')
+        .doc(uid)
+        .update(SecureMedia.photoFields(url, oldField: 'profilePic'));
   }
 
   /// Update online status
@@ -63,7 +71,7 @@ class FirestoreService {
     return _db
         .collection('users')
         .where('profileComplete', isEqualTo: true)
-        .snapshots()
+        .live()
         .map(
           (snap) => snap.docs.where((doc) => doc.id != currentUid).map((doc) {
             final user = UserModel.fromMap(doc.data(), doc.id);
@@ -84,8 +92,22 @@ class FirestoreService {
     required String senderId,
     required String receiverId,
   }) async {
+    // Not while either of us has blocked the other (the server checks too).
+    if (AppSettings.instance.blocked.contains(receiverId)) {
+      throw const FriendRequestBlocked(byMe: true);
+    }
+    final them = await _db.collection('users').doc(receiverId).get();
+    final theirBlocked = List<String>.from(them.data()?['blocked'] ?? const []);
+    if (theirBlocked.contains(senderId)) {
+      throw const FriendRequestBlocked(byMe: false);
+    }
     final id = _requestId(senderId, receiverId);
     final batch = _db.batch();
+
+    // Who is asking, copied onto the request: the receiver's list can show
+    // it straight away, without waiting for a separate profile read (which,
+    // opened from a notification on a cold start, may not get through).
+    final me = await UserCache.instance.get(senderId).catchError((_) => null);
 
     // Create the friend request
     batch.set(_db.collection('friendRequests').doc(id), {
@@ -93,6 +115,12 @@ class FirestoreService {
       'receiverId': receiverId,
       'status': 'pending',
       'timestamp': FieldValue.serverTimestamp(),
+      if (me != null) ...{
+        'senderName': me.name,
+        'senderUsername': me.username,
+        // A photo shown to friends only stays hidden: they are not one yet.
+        if (!me.photoFriendsOnly) 'senderPhoto': me.profilePic,
+      },
     });
 
     // Create notification for the receiver
@@ -126,6 +154,7 @@ class FirestoreService {
     required String senderId,
     required String receiverId,
   }) async {
+    NotificationService.instance.clearFriendRequest(senderId).ignore();
     final batch = _db.batch();
 
     // Update request status
@@ -153,12 +182,22 @@ class FirestoreService {
     );
 
     final chatId = getChatId(senderId, receiverId);
-    batch.set(_db.collection('chats').doc(chatId), {
+    final chatRef = _db.collection('chats').doc(chatId);
+    // Friends again after an unfriend: the chat and its messages are still
+    // there, so keep its last message (blanking it showed "Say hello" in
+    // the chat list over a whole conversation).
+    var chatExists = false;
+    try {
+      chatExists = (await chatRef.get()).exists;
+    } catch (_) {}
+    batch.set(chatRef, {
       'participants': [senderId, receiverId],
-      'lastMessage': '',
-      'lastMessageTime': Timestamp.now(),
-      'lastMessageSenderId': '',
-      'unreadCount': {senderId: 0, receiverId: 0},
+      if (!chatExists) ...{
+        'lastMessage': '',
+        'lastMessageTime': Timestamp.now(),
+        'lastMessageSenderId': '',
+        'unreadCount': {senderId: 0, receiverId: 0},
+      },
     }, SetOptions(merge: true));
 
     // Notify the original sender that their request was accepted
@@ -183,6 +222,7 @@ class FirestoreService {
     required String senderId,
     required String receiverId,
   }) async {
+    NotificationService.instance.clearFriendRequest(senderId).ignore();
     final id = _requestId(senderId, receiverId);
     await _db.collection('friendRequests').doc(id).delete();
   }
@@ -194,7 +234,7 @@ class FirestoreService {
         .where('receiverId', isEqualTo: userId)
         .where('status', isEqualTo: 'pending')
         .orderBy('timestamp', descending: true)
-        .snapshots()
+        .live()
         .map(
           (snap) => snap.docs
               .map((doc) => FriendRequestModel.fromMap(doc.data(), doc.id))
@@ -215,7 +255,7 @@ class FirestoreService {
     return _db
         .collection('friendRequests')
         .where(FieldPath.documentId, whereIn: [idAB, idBA])
-        .snapshots()
+        .live()
         .map((snap) {
           if (snap.docs.isEmpty) return null;
           final doc = snap.docs.first;
@@ -242,18 +282,43 @@ class FirestoreService {
         .collection('friends')
         .doc(userId)
         .collection('list')
-        .snapshots()
+        .live()
         .map((snap) => snap.docs.map((doc) => doc.id).toList());
   }
 
-  /// Get friend UserModels as a stream
-  Stream<List<UserModel>> streamFriends(String userId) {
-    return streamFriendIds(userId).asyncMap((ids) async {
-      if (ids.isEmpty) return [];
-      final futures = ids.map((id) => getUser(id));
-      final users = await Future.wait(futures);
-      return users.whereType<UserModel>().toList();
-    });
+  /// Friends as a live list, as they become known: at once everyone this
+  /// phone has saved, then everyone from the server. (Waiting for every
+  /// profile from the server first left lists empty for up to a minute on a
+  /// cold start, e.g. "Share → Amigos" said "No chats found".)
+  ///
+  /// Early lists can be incomplete: for a one-off complete list use
+  /// [getFriends].
+  Stream<List<UserModel>> streamFriends(String userId) =>
+      streamFriendIds(userId).switchMap(_friendsFor);
+
+  Stream<List<UserModel>> _friendsFor(List<String> ids) async* {
+    if (ids.isEmpty) {
+      yield <UserModel>[];
+      return;
+    }
+    final cache = UserCache.instance;
+    final saved = await Future.wait(ids.map(cache.saved));
+    final known = <String, UserModel>{for (final u in saved.nonNulls) u.uid: u};
+    List<UserModel> inOrder() => [for (final id in ids) ?known[id]];
+    if (known.isNotEmpty) yield inOrder();
+    if (known.length == ids.length && ids.every(cache.isFresh)) return;
+    final fresh = await Future.wait(ids.map(getUser));
+    for (final u in fresh) {
+      if (u != null) known[u.uid] = u;
+    }
+    yield inOrder();
+  }
+
+  /// Every friend, once (for pickers that read the list a single time).
+  Future<List<UserModel>> getFriends(String userId) async {
+    final ids = await streamFriendIds(userId).first;
+    final users = await Future.wait(ids.map(getUser));
+    return users.whereType<UserModel>().toList();
   }
 
   /// Stream all pending requests sent by a user
@@ -262,13 +327,27 @@ class FirestoreService {
         .collection('friendRequests')
         .where('senderId', isEqualTo: userId)
         .where('status', isEqualTo: 'pending')
-        .snapshots()
+        .live()
         .map(
           (snap) => snap.docs
               .map((doc) => FriendRequestModel.fromMap(doc.data(), doc.id))
               .toList(),
         );
   }
+
+  /// Block [other]: like "Remove friend" (the chat and its history stay on
+  /// both phones and in both chat lists) and, on top of that, neither can
+  /// send the other a friend request, message or call, and they no longer
+  /// see my photo, online status, last seen or stories. Unblocking does not
+  /// make us friends again.
+  Future<void> block({required String me, required String other}) async {
+    // First, so the server refuses their requests from this moment.
+    await AppSettings.instance.setBlocked(other, true);
+    await unfriend(userA: me, userB: other);
+  }
+
+  Future<void> unblock(String other) =>
+      AppSettings.instance.setBlocked(other, false);
 
   /// Remove a friend (unfriend)
   Future<void> unfriend({required String userA, required String userB}) async {
@@ -282,9 +361,9 @@ class FirestoreService {
       _db.collection('friends').doc(userB).collection('list').doc(userA),
     );
 
-    // Delete the chat document from chat list
-    final chatId = getChatId(userA, userB);
-    batch.delete(_db.collection('chats').doc(chatId));
+    // The chat and its history stay on both phones (and in both chat
+    // lists); without the friendship nothing new can be sent or called
+    // (the server rules check it).
 
     // Clean up friend request docs (both directions, ignore if missing)
     final idAB = _requestId(userA, userB);
@@ -293,29 +372,6 @@ class FirestoreService {
     batch.delete(_db.collection('friendRequests').doc(idBA));
 
     await batch.commit();
-
-    // Delete messages subcollection (Firestore batch can't delete subcollections)
-    // Do this after batch so unfriend itself doesn't fail if messages are missing
-    await _deleteMessagesSubcollection(chatId);
-    try {
-      await ChatRepository.instance.clearConversation(chatId);
-    } catch (_) {}
-  }
-
-  Future<void> _deleteMessagesSubcollection(String chatId) async {
-    const batchSize = 100;
-    final ref = _db.collection('messages').doc(chatId).collection('msgs');
-
-    while (true) {
-      final snap = await ref.limit(batchSize).get();
-      if (snap.docs.isEmpty) break;
-      final batch = _db.batch();
-      for (final doc in snap.docs) {
-        batch.delete(doc.reference);
-      }
-      await batch.commit();
-      if (snap.docs.length < batchSize) break;
-    }
   }
 
   // ─── Chats ────────────────────────────────────────────────────────────────
@@ -332,7 +388,7 @@ class FirestoreService {
         .collection('chats')
         .where('participants', arrayContains: userId)
         .orderBy('lastMessageTime', descending: true)
-        .snapshots()
+        .live()
         .map(
           (snap) => snap.docs
               .map((doc) => ChatModel.fromMap(doc.data(), doc.id))
@@ -395,7 +451,7 @@ class FirestoreService {
     final docRef = await _db.collection('groups').add({
       'name': name.trim(),
       'description': description.trim(),
-      'image': imageUrl,
+      ...SecureMedia.photoFields(imageUrl, oldField: 'image', isNew: true),
       'createdBy': creatorUid,
       'createdAt': FieldValue.serverTimestamp(),
       'admins': [creatorUid],
@@ -404,6 +460,12 @@ class FirestoreService {
       'lastMessageTime': Timestamp.now(),
       'lastMessageSenderId': '',
       'unreadCount': unreadCount,
+      // "Test created this group", then "Test added Vijaya" for each.
+      'events': [
+        _groupEvent('created', creatorUid, creatorUid),
+        for (final uid in allMembers)
+          if (uid != creatorUid) _groupEvent('added', uid, creatorUid),
+      ],
     });
 
     return docRef.id;
@@ -415,7 +477,7 @@ class FirestoreService {
         .collection('groups')
         .where('members', arrayContains: userId)
         .orderBy('lastMessageTime', descending: true)
-        .snapshots()
+        .live()
         .map(
           (snap) => snap.docs
               .map((doc) => GroupModel.fromMap(doc.data(), doc.id))
@@ -425,7 +487,7 @@ class FirestoreService {
 
   /// Stream a single group document
   Stream<GroupModel?> streamGroup(String groupId) {
-    return _db.collection('groups').doc(groupId).snapshots().map((snap) {
+    return _db.collection('groups').doc(groupId).live().map((snap) {
       if (!snap.exists || snap.data() == null) return null;
       return GroupModel.fromMap(snap.data()!, snap.id);
     });
@@ -460,17 +522,35 @@ class FirestoreService {
     final updates = <String, dynamic>{};
     if (name != null) updates['name'] = name.trim();
     if (description != null) updates['description'] = description.trim();
-    if (imageUrl != null) updates['image'] = imageUrl;
+    if (imageUrl != null) {
+      updates.addAll(SecureMedia.photoFields(imageUrl, oldField: 'image'));
+    }
     await _db.collection('groups').doc(groupId).update(updates);
   }
 
-  /// Add members to a group
+  /// A member-list banner ("Asha left") for the group's `events`.
+  static Map<String, dynamic> _groupEvent(String type, String uid, String by) =>
+      GroupEvent(
+        type: type,
+        uid: uid,
+        by: by,
+        at: DateTime.now().millisecondsSinceEpoch,
+      ).toMap();
+
+  static String get _myUid => FirebaseAuth.instance.currentUser?.uid ?? '';
+
+  /// Add members to a group (also brings back people who had left).
   Future<void> addGroupMembers({
     required String groupId,
     required List<String> newMemberUids,
   }) async {
+    final by = _myUid;
     final updates = <String, dynamic>{
       'members': FieldValue.arrayUnion(newMemberUids),
+      'pastMembers': FieldValue.arrayRemove(newMemberUids),
+      'events': FieldValue.arrayUnion([
+        for (final uid in newMemberUids) _groupEvent('added', uid, by),
+      ]),
     };
     // Initialize unread count for new members
     for (final uid in newMemberUids) {
@@ -479,7 +559,8 @@ class FirestoreService {
     await _db.collection('groups').doc(groupId).update(updates);
   }
 
-  /// Remove a member from a group
+  /// An admin removes someone. They keep the chat (read-only) and get
+  /// nothing new: no messages, notifications or calls.
   Future<void> removeGroupMember({
     required String groupId,
     required String memberUid,
@@ -487,6 +568,11 @@ class FirestoreService {
     await _db.collection('groups').doc(groupId).update({
       'members': FieldValue.arrayRemove([memberUid]),
       'admins': FieldValue.arrayRemove([memberUid]),
+      'pastMembers': FieldValue.arrayUnion([memberUid]),
+      'events': FieldValue.arrayUnion([
+        _groupEvent('removed', memberUid, _myUid),
+      ]),
+      'unreadCount.$memberUid': FieldValue.delete(),
     });
   }
 
@@ -540,12 +626,67 @@ class FirestoreService {
     }
   }
 
-  /// Leave a group (non-admin member)
+  /// Leave a group. The chat stays on this phone, read-only (like
+  /// WhatsApp); nothing new arrives. The only admin names [newAdmin] first
+  /// (the app asks), unless nobody else is left.
   Future<void> leaveGroup({
-    required String groupId,
+    required GroupModel group,
     required String userId,
+    String? newAdmin,
   }) async {
-    await removeGroupMember(groupId: groupId, memberUid: userId);
+    final updates = <String, dynamic>{
+      'members': FieldValue.arrayRemove([userId]),
+      'pastMembers': FieldValue.arrayUnion([userId]),
+      'events': FieldValue.arrayUnion([_groupEvent('left', userId, '')]),
+      'unreadCount.$userId': FieldValue.delete(),
+    };
+    if (group.isAdmin(userId)) {
+      // One write: the new admin is in before this one is out.
+      updates['admins'] = [
+        for (final a in group.admins)
+          if (a != userId) a,
+        if (newAdmin != null && !group.admins.contains(newAdmin)) newAdmin,
+      ];
+    }
+    await _db.collection('groups').doc(group.id).update(updates);
+    try {
+      await NotificationService.instance.clearConversationNotifications(
+        group.id,
+      );
+    } catch (_) {}
+  }
+
+  /// Groups [userId] left or was removed from (shown read-only).
+  Stream<List<GroupModel>> streamPastGroups(String userId) {
+    return _db
+        .collection('groups')
+        .where('pastMembers', arrayContains: userId)
+        .live()
+        .map(
+          (snap) => snap.docs
+              .map((doc) => GroupModel.fromMap(doc.data(), doc.id))
+              .where((g) => !g.isMember(userId))
+              .toList(),
+        );
+  }
+
+  /// "Delete" on a group in the chat list: its messages go from this
+  /// phone and it leaves the list. A member stays in the group, and the
+  /// next message (or being added back) brings it back, without the old
+  /// history.
+  Future<void> deleteGroupForMe(GroupModel group, String userId) async {
+    await AppSettings.instance.clearGroup(group.id);
+    try {
+      await ChatRepository.instance.clearConversation(group.id);
+    } catch (_) {}
+    try {
+      await NotificationService.instance.clearConversationNotifications(
+        group.id,
+      );
+    } catch (_) {}
+    if (group.isMember(userId)) {
+      await markGroupAsRead(groupId: group.id, userId: userId);
+    }
   }
 
   // ─── Notifications ────────────────────────────────────────────────────────
@@ -558,7 +699,7 @@ class FirestoreService {
         .collection('list')
         .orderBy('createdAt', descending: true)
         .limit(50)
-        .snapshots()
+        .live()
         .map(
           (snap) => snap.docs
               .map((doc) => NotificationModel.fromMap(doc.data(), doc.id))
@@ -582,6 +723,24 @@ class FirestoreService {
     await batch.commit();
   }
 
+  /// Deletes every notification of [userId] (the whole list, not only the
+  /// 50 the screen shows), in batches.
+  Future<void> clearAllNotifications(String userId) async {
+    final list = _db.collection('notifications').doc(userId).collection('list');
+    while (true) {
+      final snap = await list
+          .limit(400)
+          .get(const GetOptions(source: Source.server));
+      if (snap.docs.isEmpty) break;
+      final batch = _db.batch();
+      for (final doc in snap.docs) {
+        batch.delete(doc.reference);
+      }
+      await batch.commit();
+      if (snap.docs.length < 400) break;
+    }
+  }
+
   /// Unread notification count stream
   Stream<int> streamUnreadNotificationCount(String userId) {
     return _db
@@ -589,7 +748,7 @@ class FirestoreService {
         .doc(userId)
         .collection('list')
         .where('read', isEqualTo: false)
-        .snapshots()
+        .live()
         .map((snap) => snap.docs.length);
   }
 
@@ -598,7 +757,7 @@ class FirestoreService {
         .collection('friends')
         .doc(userId)
         .collection('list')
-        .snapshots()
+        .live()
         .map((snap) => snap.docs.length);
   }
 }
@@ -617,4 +776,16 @@ extension ReportsApi on FirestoreService {
       'createdAt': FieldValue.serverTimestamp(),
     });
   }
+}
+
+/// A friend request that cannot be sent because one of the two blocked the
+/// other.
+class FriendRequestBlocked implements Exception {
+  /// I blocked them (unblock first); otherwise they blocked me.
+  final bool byMe;
+  const FriendRequestBlocked({required this.byMe});
+
+  String get message => byMe
+      ? 'Unblock this person to send a friend request'
+      : "You can't send a friend request to this person";
 }

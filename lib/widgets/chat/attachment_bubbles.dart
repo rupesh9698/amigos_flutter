@@ -25,6 +25,7 @@ class AttachmentBody extends StatelessWidget {
   final Widget? senderLabel;
   final String myUid;
   final ValueChanged<List<int>>? onVote;
+  final ValueChanged<Map<String, dynamic>>? onChecklist;
 
   const AttachmentBody({
     super.key,
@@ -34,6 +35,7 @@ class AttachmentBody extends StatelessWidget {
     required this.myUid,
     this.senderLabel,
     this.onVote,
+    this.onChecklist,
   });
 
   Color get _fg => isSent ? Colors.white : AppColors.textPrimary;
@@ -62,7 +64,7 @@ class AttachmentBody extends StatelessWidget {
       ),
       MessageType.location => _location(context),
       MessageType.contact => _contact(context),
-      MessageType.poll => _poll(),
+      MessageType.poll => message.isChecklist ? _checklist() : _poll(),
       _ => Text(message.content, style: TextStyle(color: _fg)),
     };
 
@@ -290,6 +292,110 @@ class AttachmentBody extends StatelessWidget {
     );
   }
 
+  // ── Checklist ──────────────────────────────────────────────────────────────
+  Widget _checklist() {
+    final title = (message.extra['q'] ?? message.content).toString();
+    final items = message.checklistItems;
+    final done = message.checklistDone;
+    final finished = items.where((i) => done.containsKey(i.key)).length;
+    return SizedBox(
+      width: 250,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.checklist_rounded, size: 20, color: _accent),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: _fg,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 2, bottom: 6),
+            child: Text(
+              '$finished / ${items.length} ${'done'.tr}',
+              style: TextStyle(fontSize: 12, color: _soft),
+            ),
+          ),
+          for (final item in items)
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onChecklist == null
+                  ? null
+                  : () {
+                      HapticFeedback.selectionClick();
+                      onChecklist!({
+                        'c': 'check',
+                        'k': item.key,
+                        'v': !done.containsKey(item.key),
+                      });
+                    },
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 5),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      done.containsKey(item.key)
+                          ? Icons.check_circle_rounded
+                          : Icons.radio_button_unchecked_rounded,
+                      size: 21,
+                      color: done.containsKey(item.key) ? _accent : _soft,
+                    ),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: Text(
+                        item.text,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          color: done.containsKey(item.key) ? _soft : _fg,
+                          decoration: done.containsKey(item.key)
+                              ? TextDecoration.lineThrough
+                              : null,
+                          decorationColor: _soft,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          if (onChecklist != null)
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => onChecklist!({'c': 'add'}),
+              child: Padding(
+                padding: const EdgeInsets.only(top: 6, bottom: 2),
+                child: Row(
+                  children: [
+                    Icon(Icons.add_rounded, size: 21, color: _accent),
+                    const SizedBox(width: 9),
+                    Text(
+                      'Add item'.tr,
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w700,
+                        color: _accent,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   // ── Poll ───────────────────────────────────────────────────────────────────
   Widget _poll() {
     final question = (message.extra['q'] ?? message.content).toString();
@@ -460,6 +566,8 @@ class _VoiceBody extends StatelessWidget {
     required this.tint,
   });
 
+  static const double _waveWidth = 236 - 42 - 10;
+
   static String _clock(Duration d) =>
       '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
 
@@ -540,29 +648,30 @@ class _VoiceBody extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        // Waveform — tap or drag to seek.
-                        LayoutBuilder(
-                          builder: (context, box) => GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTapDown: !active
-                                ? null
-                                : (d) => VoicePlayer.instance.seek(
-                                    message.id,
-                                    length *
-                                        (d.localPosition.dx / box.maxWidth)
-                                            .clamp(0.0, 1.0),
-                                  ),
-                            child: SizedBox(
-                              height: 30,
-                              child: CustomPaint(
-                                size: Size(box.maxWidth, 30),
-                                painter: _WavePainter(
-                                  bars: bars,
-                                  progress: progress,
-                                  played: accent,
-                                  rest: soft.withValues(alpha: 0.45),
+                        // Waveform — tap or drag to seek. A fixed width
+                        // (the row is 236: button 42, gap 10): the bubble
+                        // sizes itself with IntrinsicWidth, which a
+                        // LayoutBuilder can't answer (in debug builds that
+                        // left the whole chat blank).
+                        GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTapDown: !active
+                              ? null
+                              : (d) => VoicePlayer.instance.seek(
+                                  message.id,
+                                  length *
+                                      (d.localPosition.dx / _waveWidth).clamp(
+                                        0.0,
+                                        1.0,
+                                      ),
                                 ),
-                              ),
+                          child: CustomPaint(
+                            size: const Size(_waveWidth, 30),
+                            painter: _WavePainter(
+                              bars: bars,
+                              progress: progress,
+                              played: accent,
+                              rest: soft.withValues(alpha: 0.45),
                             ),
                           ),
                         ),
@@ -1034,17 +1143,57 @@ class _FileBodyState extends State<_FileBody> {
               ),
             ),
             const SizedBox(width: 6),
-            if (_busy)
-              SizedBox(
-                width: 22,
-                height: 22,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2,
-                  color: widget.accent,
-                ),
-              )
-            else if (!local)
-              Icon(Icons.download_rounded, color: widget.accent),
+            ListenableBuilder(
+              listenable: Listenable.merge([
+                ChatRepository.instance.uploads,
+                ChatRepository.instance.downloads,
+              ]),
+              builder: (context, _) {
+                final repo = ChatRepository.instance;
+                final id = widget.message.id;
+                // Being sent: the upload ring is drawn over this spot.
+                if (repo.uploads.value.containsKey(id)) {
+                  return const SizedBox(width: 44, height: 44);
+                }
+                final p = repo.downloads.value[id];
+                if (p != null || _busy || repo.isDownloading(id)) {
+                  return SizedBox(
+                    width: 40,
+                    height: 40,
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        SizedBox(
+                          width: 34,
+                          height: 34,
+                          child: CircularProgressIndicator(
+                            value: p?.clamp(0.02, 1.0),
+                            strokeWidth: 2.4,
+                            color: widget.accent,
+                            backgroundColor: widget.accent.withValues(
+                              alpha: 0.18,
+                            ),
+                          ),
+                        ),
+                        if (p != null)
+                          Text(
+                            '${(p * 100).floor()}%',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              color: widget.fg,
+                            ),
+                          ),
+                      ],
+                    ),
+                  );
+                }
+                if (!local) {
+                  return Icon(Icons.download_rounded, color: widget.accent);
+                }
+                return const SizedBox.shrink();
+              },
+            ),
           ],
         ),
       ),

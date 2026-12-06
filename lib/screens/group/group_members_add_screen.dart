@@ -32,7 +32,7 @@ class _GroupMembersAddScreenState extends State<GroupMembersAddScreen> {
     if (_initialized) return;
     _initialized = true;
 
-    final friends = await _firestoreService.streamFriends(_currentUid).first;
+    final friends = await _firestoreService.getFriends(_currentUid);
 
     // People already in the group are not offered.
     final eligible =

@@ -1,12 +1,13 @@
+import '../../widgets/common/animations.dart';
 import '../../widgets/common/list_card.dart';
 import 'package:amigos/l10n/l10n.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import '../../config/app_colors.dart';
 import '../../models/friend_request_model.dart';
 import '../../models/user_model.dart';
 import '../../services/firestore_service.dart';
+import '../../services/user_cache.dart';
 
 class FriendRequestScreen extends StatefulWidget {
   const FriendRequestScreen({super.key});
@@ -16,6 +17,15 @@ class FriendRequestScreen extends StatefulWidget {
 }
 
 class _FriendRequestScreenState extends State<FriendRequestScreen> {
+  final Map<String, Stream<UserModel?>> _senders = {};
+
+  /// The sender's profile: one read that waits for sign-in, then live.
+  Stream<UserModel?> _senderOf(String uid) => _senders[uid] ??= () async* {
+    final first = await UserCache.instance.get(uid);
+    if (first != null) yield first;
+    yield* UserCache.instance.watch(uid);
+  }().asBroadcastStream();
+
   final FirestoreService _firestoreService = FirestoreService();
   final String _currentUid = FirebaseAuth.instance.currentUser!.uid;
 
@@ -111,10 +121,15 @@ class _FriendRequestScreenState extends State<FriendRequestScreen> {
               final request = requests[index];
               final isProcessing = _processingIds.contains(request.id);
 
-              return FutureBuilder<UserModel?>(
-                future: _firestoreService.getUser(request.senderId),
+              return StreamBuilder<UserModel?>(
+                // Live: fills in as soon as the profile can be read, also
+                // when the screen was opened straight from a notification.
+                stream: _senderOf(request.senderId),
+                initialData: UserCache.instance.peek(request.senderId),
                 builder: (context, userSnap) {
-                  final user = userSnap.data;
+                  // Until the profile itself arrives, the copy saved on the
+                  // request (always there once the request is).
+                  final user = userSnap.data ?? request.senderPreview;
 
                   return ListCard(
                     child: ListTile(
@@ -122,26 +137,10 @@ class _FriendRequestScreenState extends State<FriendRequestScreen> {
                         horizontal: 16,
                         vertical: 6,
                       ),
-                      leading: CircleAvatar(
+                      leading: AppAvatar(
+                        imageUrl: user?.profilePic,
+                        name: user?.name ?? '',
                         radius: 28,
-                        backgroundColor: AppColors.primary.withValues(
-                          alpha: 0.15,
-                        ),
-                        backgroundImage: (user?.profilePic.isNotEmpty ?? false)
-                            ? CachedNetworkImageProvider(user!.profilePic)
-                            : null,
-                        child: (user?.profilePic.isEmpty ?? true)
-                            ? Text(
-                                user?.name.isNotEmpty == true
-                                    ? user!.name[0].toUpperCase()
-                                    : '?',
-                                style: const TextStyle(
-                                  fontSize: 20,
-                                  fontWeight: FontWeight.bold,
-                                  color: AppColors.primary,
-                                ),
-                              )
-                            : null,
                       ),
                       title: Text(
                         user?.name ?? 'Loading...'.tr,

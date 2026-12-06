@@ -1,3 +1,4 @@
+import '../services/secure_media.dart';
 import '../services/relationships.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
@@ -14,7 +15,19 @@ class UserModel {
 
   /// Lower-case form of [name]; unique across all users.
   final String username;
-  final String profilePic;
+  final String _photo;
+
+  /// The owner chose "only friends" for their photo.
+  final bool photoFriendsOnly;
+
+  /// This person has blocked the signed-in user.
+  final bool blockedMe;
+
+  /// Checked each time it is read, not when the profile arrived: profiles
+  /// often load before the friends list does, and the photo must appear
+  /// once it has.
+  String get profilePic =>
+      photoFriendsOnly && !Relationships.isFriendOrMe(uid) ? '' : _photo;
 
   /// What the profile says. On its own it cannot be trusted: an app that is
   /// killed never gets the chance to write "offline".
@@ -42,14 +55,17 @@ class UserModel {
     required this.uid,
     required this.name,
     this.username = '',
-    this.profilePic = '',
+    String profilePic = '',
+    this.photoFriendsOnly = false,
     bool online = false,
     this.lastSeen,
     this.fcmToken = '',
     this.publicKey = '',
     required this.createdAt,
     this.e2e,
-  }) : onlineFlag = online;
+    this.blockedMe = false,
+  }) : onlineFlag = online,
+       _photo = profilePic;
 
   /// `@username`, or empty for accounts that have not picked one yet.
   String get handle => username.isEmpty ? '' : '@$username';
@@ -63,19 +79,27 @@ class UserModel {
     //  • photo "only friends" → no photo for anyone else;
     //  • last seen hidden (from everyone, or from this user) → neither
     //    online nor last seen.
-    final photoHidden =
-        map['photoVisibility'] == 'friends' && !Relationships.isFriendOrMe(uid);
-    final presenceHidden =
+    //  • they blocked me → no photo, online or last seen either.
+    final blockedMe =
         uid != Relationships.myUid &&
-        (map['hideLastSeen'] == true ||
-            ((map['hideOnlineFrom'] as List?)?.contains(Relationships.myUid) ??
-                false));
+        Relationships.myUid.isNotEmpty &&
+        ((map['blocked'] as List?)?.contains(Relationships.myUid) ?? false);
+    final presenceHidden =
+        blockedMe ||
+        uid != Relationships.myUid &&
+            (map['hideLastSeen'] == true ||
+                ((map['hideOnlineFrom'] as List?)?.contains(
+                      Relationships.myUid,
+                    ) ??
+                    false));
 
     return UserModel(
       uid: uid,
       name: map['name'] ?? '',
       username: map['username'] ?? '',
-      profilePic: photoHidden ? '' : (map['profilePic'] ?? ''),
+      profilePic: blockedMe ? '' : SecureMedia.readPhoto(map),
+      blockedMe: blockedMe,
+      photoFriendsOnly: map['photoVisibility'] == 'friends',
       online: presenceHidden ? false : (map['online'] ?? false),
       lastSeen: presenceHidden || map['lastSeen'] == null
           ? null
@@ -95,7 +119,7 @@ class UserModel {
     return {
       'name': name,
       'username': username,
-      'profilePic': profilePic,
+      ...SecureMedia.photoFields(_photo, oldField: 'profilePic', isNew: true),
       'online': onlineFlag,
       'lastSeen': lastSeen != null ? Timestamp.fromDate(lastSeen!) : null,
       'fcmToken': fcmToken,
@@ -117,7 +141,8 @@ class UserModel {
       uid: uid,
       name: name ?? this.name,
       username: username ?? this.username,
-      profilePic: profilePic ?? this.profilePic,
+      profilePic: profilePic ?? _photo,
+      photoFriendsOnly: photoFriendsOnly,
       online: online ?? onlineFlag,
       lastSeen: lastSeen ?? this.lastSeen,
       fcmToken: fcmToken ?? this.fcmToken,

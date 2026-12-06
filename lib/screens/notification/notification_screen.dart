@@ -2,13 +2,13 @@ import 'package:amigos/l10n/l10n.dart';
 import '../../widgets/common/animations.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:intl/intl.dart';
 import '../../config/app_colors.dart';
 import '../../config/app_routes.dart';
 import '../../models/notification_model.dart';
 import '../../models/user_model.dart';
 import '../../services/firestore_service.dart';
+import '../../services/notification_service.dart';
 
 class NotificationScreen extends StatefulWidget {
   const NotificationScreen({super.key});
@@ -52,28 +52,11 @@ class _NotificationScreenState extends State<NotificationScreen> {
     }
   }
 
-  Color _colorForType(String type) {
-    switch (type) {
-      case 'like':
-        return Colors.red;
-      case 'comment':
-        return AppColors.primary;
-      case 'friendRequest':
-        return AppColors.online;
-      case 'friendRequestAccepted':
-        return AppColors.online;
-      case 'message':
-        return AppColors.primary;
-      case 'newStory':
-        return Colors.orange;
-      case 'groupMessage':
-        return Colors.teal;
-      case 'groupAdded':
-        return Colors.teal;
-      default:
-        return AppColors.textSecondary;
-    }
-  }
+  /// One accent for everything; likes keep a soft red heart.
+  Color _colorForType(String type) => switch (type) {
+    'like' => AppColors.error,
+    _ => AppColors.primary,
+  };
 
   void _handleNotificationTap(BuildContext context, NotificationModel notif) {
     switch (notif.type) {
@@ -123,11 +106,75 @@ class _NotificationScreenState extends State<NotificationScreen> {
     });
   }
 
+  bool _clearing = false;
+
+  /// Deletes every notification: the list here (on the server too) and
+  /// what the app shows in the phone's notification shade.
+  Future<void> _clearAll() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Clear all notifications?'.tr),
+        content: Text(
+          "They are deleted from this list and from your phone's "
+                  "notifications. This can't be undone."
+              .tr,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text('Cancel'.tr),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(
+              'Clear all'.tr,
+              style: TextStyle(color: AppColors.error),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _clearing = true);
+    try {
+      await NotificationService.instance.clearAllShown();
+      await _firestoreService.clearAllNotifications(_currentUid);
+    } catch (_) {
+      if (mounted) {
+        showAppSnack(
+          context,
+          'Could not clear notifications. Try again.'.tr,
+          error: true,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _clearing = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: AppColors.background,
-      appBar: AppBar(title: Text('Notifications'.tr)),
+      appBar: AppBar(
+        title: Text('Notifications'.tr),
+        actions: [
+          if (_clearing)
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 18),
+              child: Center(
+                child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+            )
+          else
+            TextButton(onPressed: _clearAll, child: Text('Clear all'.tr)),
+        ],
+      ),
       body: StreamBuilder<List<NotificationModel>>(
         stream: _firestoreService.streamNotifications(_currentUid),
         builder: (context, snapshot) {
@@ -197,28 +244,10 @@ class _NotificationScreenState extends State<NotificationScreen> {
                             // Avatar with notification icon badge
                             Stack(
                               children: [
-                                CircleAvatar(
+                                AppAvatar(
+                                  imageUrl: user?.profilePic,
+                                  name: user?.name ?? '',
                                   radius: 24,
-                                  backgroundColor: AppColors.primary.withValues(
-                                    alpha: 0.15,
-                                  ),
-                                  backgroundImage:
-                                      (user?.profilePic.isNotEmpty ?? false)
-                                      ? CachedNetworkImageProvider(
-                                          user!.profilePic,
-                                        )
-                                      : null,
-                                  child: (user?.profilePic.isEmpty ?? true)
-                                      ? Text(
-                                          user?.name.isNotEmpty == true
-                                              ? user!.name[0].toUpperCase()
-                                              : '?',
-                                          style: const TextStyle(
-                                            fontWeight: FontWeight.bold,
-                                            color: AppColors.primary,
-                                          ),
-                                        )
-                                      : null,
                                 ),
                                 Positioned(
                                   bottom: 0,

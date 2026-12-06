@@ -1,3 +1,4 @@
+import 'live_query.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -274,7 +275,7 @@ class LiveLocationService {
 
   /// Everyone currently sharing in [convId] (including this phone).
   Stream<List<LivePoint>> watch(String convId) {
-    return _shares(convId).snapshots().asyncMap((snap) async {
+    return _shares(convId).live().asyncMap((snap) async {
       final now = DateTime.now().millisecondsSinceEpoch;
       final points = <LivePoint>[];
       for (final doc in snap.docs) {

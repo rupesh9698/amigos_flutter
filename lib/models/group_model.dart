@@ -1,3 +1,4 @@
+import '../services/secure_media.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 class GroupModel {
@@ -28,6 +29,13 @@ class GroupModel {
   /// Pinned message ids (newest first, at most 3).
   final List<String> pinned;
 
+  /// People who left or were removed (and were not added back). They keep
+  /// the chat, read-only, like WhatsApp.
+  final List<String> pastMembers;
+
+  /// Who joined, left or was removed, oldest first: the banners in the chat.
+  final List<GroupEvent> events;
+
   GroupModel({
     required this.id,
     required this.name,
@@ -49,7 +57,44 @@ class GroupModel {
     this.approveMembers = false,
     this.inviteCode = '',
     this.pinned = const [],
+    this.pastMembers = const [],
+    this.events = const [],
   });
+
+  bool isPastMember(String uid) =>
+      !members.contains(uid) && pastMembers.contains(uid);
+
+  /// When [uid] last left or was removed (null while a member).
+  GroupEvent? exitOf(String uid) {
+    if (members.contains(uid)) return null;
+    for (final e in events.reversed) {
+      if (e.uid == uid && e.isExit) return e;
+    }
+    return null;
+  }
+
+  /// When the group last had something for [uid] (ms): a message while
+  /// they are in it, or a join / leave they may see.
+  int lastActivityFor(String uid) {
+    final seen = eventsFor(uid);
+    final event = seen.isEmpty ? 0 : seen.last.at;
+    if (!isMember(uid)) return event;
+    final message = lastMessage.isEmpty
+        ? 0
+        : (lastMessageTime?.millisecondsSinceEpoch ?? 0);
+    return message > event ? message : event;
+  }
+
+  /// The events [uid] may see: all of them for a member; for someone who
+  /// left, only up to the moment they left.
+  List<GroupEvent> eventsFor(String uid) {
+    final exit = exitOf(uid);
+    if (exit == null) return events;
+    return [
+      for (final e in events)
+        if (e.at <= exit.at) e,
+    ];
+  }
 
   bool canSend(String uid) =>
       isMember(uid) && (!onlyAdminsSend || isAdmin(uid));
@@ -65,7 +110,7 @@ class GroupModel {
       id: id,
       name: map['name'] ?? '',
       description: map['description'] ?? '',
-      image: map['image'] ?? '',
+      image: SecureMedia.readPhoto(map),
       createdBy: map['createdBy'] ?? '',
       createdAt: map['createdAt'] != null
           ? (map['createdAt'] as Timestamp).toDate()
@@ -86,6 +131,8 @@ class GroupModel {
       approveMembers: map['approveMembers'] == true,
       inviteCode: (map['inviteCode'] ?? '').toString(),
       pinned: List<String>.from(map['pinned'] ?? const []),
+      pastMembers: List<String>.from(map['pastMembers'] ?? const []),
+      events: GroupEvent.listFrom(map['events']),
     );
   }
 
@@ -101,7 +148,7 @@ class GroupModel {
     return {
       'name': name,
       'description': description,
-      'image': image,
+      ...SecureMedia.photoFields(image, oldField: 'image', isNew: true),
       'createdBy': createdBy,
       'createdAt': Timestamp.fromDate(createdAt),
       'admins': admins,
@@ -113,5 +160,59 @@ class GroupModel {
       'lastMessageSenderId': lastMessageSenderId,
       'unreadCount': unreadCount,
     };
+  }
+}
+
+/// Something that happened to the member list, shown as a banner in the
+/// chat ("Asha left", "You removed Ravi").
+class GroupEvent {
+  /// 'created', 'added', 'joined' (invite link), 'left' or 'removed'.
+  final String type;
+
+  /// Who joined / left / was removed.
+  final String uid;
+
+  /// Who did it ('' for joined / left).
+  final String by;
+
+  /// When, in ms since epoch.
+  final int at;
+
+  const GroupEvent({
+    required this.type,
+    required this.uid,
+    this.by = '',
+    required this.at,
+  });
+
+  bool get isExit => type == 'left' || type == 'removed';
+
+  DateTime get time => DateTime.fromMillisecondsSinceEpoch(at);
+
+  Map<String, dynamic> toMap() => {'t': type, 'u': uid, 'by': by, 'at': at};
+
+  static List<GroupEvent> listFrom(Object? raw) {
+    if (raw is! List) return const [];
+    final out = <GroupEvent>[];
+    for (final e in raw) {
+      if (e is! Map) continue;
+      final type = e['t'], uid = e['u'], at = e['at'];
+      if (type is! String || uid is! String || at is! num) continue;
+      out.add(
+        GroupEvent(
+          type: type,
+          uid: uid,
+          by: e['by'] is String ? e['by'] as String : '',
+          at: at.toInt(),
+        ),
+      );
+    }
+    // Same moment (a new group): "created" before "added".
+    out.sort((a, b) {
+      final byTime = a.at.compareTo(b.at);
+      if (byTime != 0) return byTime;
+      return (a.type == 'created' ? 0 : 1) - (b.type == 'created' ? 0 : 1);
+    });
+    return out;
   }
 }

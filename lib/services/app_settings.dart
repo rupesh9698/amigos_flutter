@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import '../widgets/chat/chat_wallpaper.dart';
 import '../l10n/l10n.dart';
 import '../config/app_colors.dart';
 import 'package:flutter/material.dart';
@@ -6,6 +9,33 @@ import 'dart:convert';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+/// A chat folder the user made ("Family", "Work"): a name and the chats
+/// and groups in it. Shown as a tab next to All · Unread · Favourites.
+class ChatFolder {
+  final String id;
+  final String name;
+  final Set<String> chats;
+
+  const ChatFolder({required this.id, required this.name, required this.chats});
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'chats': chats.toList(),
+  };
+
+  static ChatFolder? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final id = raw['id'], name = raw['name'];
+    if (id is! String || name is! String || name.trim().isEmpty) return null;
+    return ChatFolder(
+      id: id,
+      name: name,
+      chats: Set<String>.from((raw['chats'] as List?) ?? const []),
+    );
+  }
+}
 
 /// When media may download by itself.
 enum AutoDownload { always, wifiOnly, never }
@@ -30,6 +60,9 @@ class AppSettings extends ChangeNotifier {
   bool onboardingDone = false;
   double fontScale = 1.0;
   int wallpaper = 0; // index into [wallpapers]
+
+  /// A photo chosen as the wallpaper of every chat (over [wallpaper]).
+  ChatWallpaper? wallpaperPhoto;
   bool enterToSend = false;
   ThemeMode themeMode = ThemeMode.system;
 
@@ -48,8 +81,19 @@ class AppSettings extends ChangeNotifier {
   Set<String> pinned = {};
   Set<String> archived = {};
 
+  /// Groups deleted from this phone's chat list → when (ms). Hidden until
+  /// something newer happens in them (a message, being added back); what
+  /// came before stays deleted.
+  Map<String, int> clearedGroups = {};
+
   /// Chats and groups marked as favourites (the Favourites filter).
   Set<String> favourites = {};
+
+  /// The user's own chat folders, in tab order.
+  List<ChatFolder> folders = [];
+
+  /// Most folders one can make (tabs beyond this get unwieldy).
+  static const int maxFolders = 10;
 
   /// People who see "close friends" stories.
   Set<String> closeFriends = {};
@@ -68,6 +112,9 @@ class AppSettings extends ChangeNotifier {
 
   /// Chat themes chosen per chat (index into ChatTheme.all).
   Map<String, int> chatThemes = {};
+
+  /// Wallpapers chosen for one chat or group (over the common one).
+  Map<String, ChatWallpaper> chatWallpapers = {};
 
   static const int maxPinned = 3;
 
@@ -94,6 +141,7 @@ class AppSettings extends ChangeNotifier {
       0,
       wallpapers.length - 1,
     );
+    wallpaperPhoto = _wallpaperFrom(_prefs.getString('wallpaper_photo'));
     enterToSend = _prefs.getBool('enter_to_send') ?? false;
     language = _prefs.getString('language') ?? 'system';
     L10n.use(language);
@@ -123,7 +171,17 @@ class AppSettings extends ChangeNotifier {
         : Audience.everyone;
     pinned = _set('pinned_$uid');
     archived = _set('archived_$uid');
+    clearedGroups = {};
+    try {
+      final raw = _prefs.getString('clearedGroups_$uid');
+      if (raw != null) {
+        (jsonDecode(raw) as Map).forEach((k, v) {
+          if (v is num) clearedGroups[k as String] = v.toInt();
+        });
+      }
+    } catch (_) {}
     favourites = _set('favourites_$uid');
+    folders = _readFolders(_prefs.getString('folders_$uid'));
     closeFriends = _set('closeFriends_$uid');
     mutedStories = _set('mutedStories_$uid');
     hideOnlineFrom = _set('hideOnlineFrom_$uid');
@@ -134,6 +192,16 @@ class AppSettings extends ChangeNotifier {
     chatThemes = rawThemes == null
         ? {}
         : Map<String, int>.from(jsonDecode(rawThemes) as Map);
+    chatWallpapers = {};
+    try {
+      final raw = _prefs.getString('chat_wallpapers_$uid');
+      if (raw != null) {
+        (jsonDecode(raw) as Map).forEach((k, v) {
+          final wp = ChatWallpaper.fromJson(v);
+          if (wp != null) chatWallpapers[k as String] = wp;
+        });
+      }
+    } catch (_) {}
     final rawDrafts = _prefs.getString('drafts_$uid');
     drafts = rawDrafts == null
         ? {}
@@ -158,7 +226,9 @@ class AppSettings extends ChangeNotifier {
     _uid = '';
     pinned = {};
     archived = {};
+    clearedGroups = {};
     favourites = {};
+    folders = [];
     closeFriends = {};
     mutedStories = {};
     hideOnlineFrom = {};
@@ -170,6 +240,50 @@ class AppSettings extends ChangeNotifier {
   }
 
   Set<String> _set(String key) => (_prefs.getStringList(key) ?? []).toSet();
+
+  static List<ChatFolder> _readFolders(Object? raw) {
+    try {
+      final list = raw is String ? jsonDecode(raw) : raw;
+      if (list is! List) return [];
+      return [for (final f in list) ?ChatFolder.fromJson(f)];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> _saveFolders() => _prefs.setString(
+    'folders_$_uid',
+    jsonEncode([for (final f in folders) f.toJson()]),
+  );
+
+  /// Adds [folder], or replaces the one with its id.
+  Future<void> saveFolder(ChatFolder folder) async {
+    final i = folders.indexWhere((f) => f.id == folder.id);
+    i < 0 ? folders.add(folder) : folders[i] = folder;
+    await _saveFolders();
+    notifyListeners();
+  }
+
+  Future<void> deleteFolder(String id) async {
+    folders.removeWhere((f) => f.id == id);
+    await _saveFolders();
+    notifyListeners();
+  }
+
+  /// Puts [convId] in or takes it out of folder [folderId].
+  Future<void> setInFolder(String folderId, String convId, bool inside) async {
+    final i = folders.indexWhere((f) => f.id == folderId);
+    if (i < 0) return;
+    final chats = {...folders[i].chats};
+    inside ? chats.add(convId) : chats.remove(convId);
+    folders[i] = ChatFolder(
+      id: folders[i].id,
+      name: folders[i].name,
+      chats: chats,
+    );
+    await _saveFolders();
+    notifyListeners();
+  }
 
   DocumentReference<Map<String, dynamic>> get _profile =>
       FirebaseFirestore.instance.collection('users').doc(_uid);
@@ -223,8 +337,67 @@ class AppSettings extends ChangeNotifier {
   Future<void> setWallpaper(int index) async {
     wallpaper = index;
     await _prefs.setInt('wallpaper', index);
-    await _prefs.setInt('wallpaper', index);
     notifyListeners();
+  }
+
+  static ChatWallpaper? _wallpaperFrom(String? raw) {
+    if (raw == null) return null;
+    try {
+      return ChatWallpaper.fromJson(jsonDecode(raw));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The common wallpaper, when the user picked one (the default soft tint
+  /// does not count).
+  ChatWallpaper? get commonWallpaper =>
+      wallpaperPhoto ??
+      (wallpaper == 0 ? null : ChatWallpaper.color(wallpaper));
+
+  /// What a chat shows: its own wallpaper, else the common one, else null
+  /// (then its theme's background or the default tint).
+  ChatWallpaper? wallpaperFor(String convId) =>
+      chatWallpapers[convId] ?? commonWallpaper;
+
+  /// Sets the common wallpaper; null puts the default back.
+  Future<void> setCommonWallpaper(ChatWallpaper? wp) async {
+    final old = wallpaperPhoto;
+    if (wp == null || !wp.isPhoto) {
+      wallpaperPhoto = null;
+      await _prefs.remove('wallpaper_photo');
+      wallpaper = wp?.color ?? 0;
+      await _prefs.setInt('wallpaper', wallpaper);
+    } else {
+      wallpaperPhoto = wp;
+      await _prefs.setString('wallpaper_photo', jsonEncode(wp.toJson()));
+    }
+    _dropPhoto(old);
+    notifyListeners();
+  }
+
+  /// Sets (or with null, removes) the wallpaper of one chat or group.
+  Future<void> setChatWallpaper(String convId, ChatWallpaper? wp) async {
+    final old = chatWallpapers[convId];
+    wp == null ? chatWallpapers.remove(convId) : chatWallpapers[convId] = wp;
+    await _prefs.setString(
+      'chat_wallpapers_$_uid',
+      jsonEncode(chatWallpapers.map((k, v) => MapEntry(k, v.toJson()))),
+    );
+    _dropPhoto(old);
+    notifyListeners();
+  }
+
+  /// Deletes a wallpaper photo nothing uses any more.
+  void _dropPhoto(ChatWallpaper? old) {
+    final path = old?.path;
+    if (path == null) return;
+    final used =
+        wallpaperPhoto?.path == path ||
+        chatWallpapers.values.any((w) => w.path == path);
+    if (!used) {
+      File(path).delete().catchError((_) => File(path));
+    }
   }
 
   Future<void> setEnterToSend(bool value) async {
@@ -291,6 +464,16 @@ class AppSettings extends ChangeNotifier {
     value ? archived.add(convId) : archived.remove(convId);
     if (value) pinned.remove(convId);
     await _saveSet('archived', archived);
+    await _saveSet('pinned', pinned);
+    notifyListeners();
+  }
+
+  /// "Delete" on a group in the chat list: off this phone until it has
+  /// something new.
+  Future<void> clearGroup(String groupId) async {
+    clearedGroups[groupId] = DateTime.now().millisecondsSinceEpoch;
+    pinned.remove(groupId);
+    await _prefs.setString('clearedGroups_$_uid', jsonEncode(clearedGroups));
     await _saveSet('pinned', pinned);
     notifyListeners();
   }
@@ -401,6 +584,7 @@ class AppSettings extends ChangeNotifier {
     'pinned': pinned.toList(),
     'archived': archived.toList(),
     'favourites': favourites.toList(),
+    'folders': [for (final f in folders) f.toJson()],
     'closeFriends': closeFriends.toList(),
     'mutedStories': mutedStories.toList(),
     'muted': muted.toList(),
@@ -430,6 +614,10 @@ class AppSettings extends ChangeNotifier {
       pinned = Set<String>.from(map['pinned'] ?? pinned);
       archived = Set<String>.from(map['archived'] ?? archived);
       favourites = Set<String>.from(map['favourites'] ?? favourites);
+      if (map['folders'] is List) {
+        folders = _readFolders(map['folders']);
+        await _saveFolders();
+      }
       closeFriends = Set<String>.from(map['closeFriends'] ?? closeFriends);
       mutedStories = Set<String>.from(map['mutedStories'] ?? mutedStories);
       locked = Set<String>.from(map['locked'] ?? locked);

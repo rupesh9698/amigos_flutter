@@ -1,3 +1,4 @@
+import '../../config/system_bars.dart';
 import 'package:amigos/l10n/l10n.dart';
 import 'dart:math' as math;
 
@@ -52,7 +53,7 @@ class _SplashScreenState extends State<SplashScreen>
   @override
   Widget build(BuildContext context) {
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: SystemUiOverlayStyle.light,
+      value: SystemBars.light,
       child: Scaffold(
         body: Container(
           width: double.infinity,

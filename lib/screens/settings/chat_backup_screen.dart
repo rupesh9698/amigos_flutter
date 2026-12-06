@@ -684,6 +684,27 @@ class _ChatBackupScreenState extends State<ChatBackupScreen> {
                                   await _backup.setIncluded(part, v);
                                 },
                         ),
+                      // Only one profile photo per user, so no switch: the
+                      // latest photo and the highlights are always kept.
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        dense: true,
+                        leading: Icon(
+                          Icons.account_circle_outlined,
+                          color: AppColors.primary,
+                        ),
+                        title: Text('Profile photo and highlights'.tr),
+                        subtitle: Text(
+                          'Always included: your latest profile photo and '
+                                  'your story highlights'
+                              .tr,
+                        ),
+                        trailing: Icon(
+                          Icons.check_circle_rounded,
+                          color: AppColors.primary,
+                          size: 22,
+                        ),
+                      ),
                       Padding(
                         padding: EdgeInsets.only(top: 6),
                         child: Text(

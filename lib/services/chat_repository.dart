@@ -1,3 +1,4 @@
+import 'live_query.dart';
 import 'telemetry.dart';
 import 'storage_service.dart';
 import 'e2e/chunked_media.dart';
@@ -62,6 +63,10 @@ class ChatRepository {
   final Map<String, int> _checkedAt = {};
   final Set<String> _live = {};
   final Set<String> _downloading = {};
+
+  /// Downloads that failed lately: when, and whether the file is gone from
+  /// the server for good (the sender has to send it again).
+  final Map<String, ({DateTime at, bool gone})> _failed = {};
   final List<StreamSubscription> _autoSubs = [];
 
   String get uid => _uid ?? FirebaseAuth.instance.currentUser!.uid;
@@ -75,6 +80,51 @@ class ChatRepository {
 
   void _notify(String convId) {
     if (!_changes.isClosed) _changes.add(convId);
+  }
+
+  // ── Download state (for the bubbles) ───────────────────────────────────────
+
+  bool isDownloading(String id) => _downloading.contains(id);
+
+  /// The file can no longer be fetched (deleted from the server).
+  bool downloadGone(String id) => _failed[id]?.gone == true;
+
+  /// Whether a bubble may start a download by itself: nothing is running and
+  /// the last attempt did not fail in the past minute.
+  bool mayAutoDownload(String id) {
+    if (_downloading.contains(id)) return false;
+    final f = _failed[id];
+    if (f == null) return true;
+    return !f.gone &&
+        DateTime.now().difference(f.at) > const Duration(minutes: 1);
+  }
+
+  /// The connection is back: downloads that failed may try again.
+  void retryFailedDownloads() {
+    if (_failed.isEmpty) return;
+    _failed.removeWhere((_, f) => !f.gone);
+    _notify('*');
+  }
+
+  Timer? _reconnectRetry;
+
+  /// The phone is online again. Right after a network switch the server is
+  /// often not reachable yet (Wi-Fi still joining, DNS not ready), so a
+  /// single try can fail at once and leave the message failed. Failed sends
+  /// and downloads are tried now and twice more shortly after.
+  void onBackOnline() {
+    void attempt() {
+      retryFailedDownloads();
+      unawaited(resendFailed());
+    }
+
+    _reconnectRetry?.cancel();
+    attempt();
+    var rounds = 0;
+    _reconnectRetry = Timer.periodic(const Duration(seconds: 12), (t) {
+      if (++rounds >= 2) t.cancel();
+      attempt();
+    });
   }
 
   // ── Lifecycle ──────────────────────────────────────────────────────────────
@@ -155,6 +205,7 @@ class ChatRepository {
       await ensureReady();
       await reconcilePending();
       await purgeExpired();
+      unawaited(resendFailed());
     } catch (e) {
       debugPrint('ChatRepository start: $e');
     }
@@ -178,6 +229,32 @@ class ChatRepository {
   static String chatIdFor(String a, String b) {
     final sorted = [a, b]..sort();
     return '${sorted[0]}_${sorted[1]}';
+  }
+
+  /// "Message yourself" (both halves of the id are the same person).
+  static bool isSelfChat(String convId) {
+    final ids = convId.split('_');
+    return ids.length == 2 && ids[0] == ids[1];
+  }
+
+  /// A note to myself: it never leaves the phone (the Drive backup keeps it
+  /// like any chat). Only the chat-list entry is on the server, with no
+  /// content, so the chat shows in the list on this phone.
+  Future<void> _keepSelf(MessageModel m) async {
+    await _db.updateFields(m.id, {'status': MessageStatus.sent.index});
+    _notify(m.convId);
+    try {
+      await _fs.collection('chats').doc(m.convId).set({
+        'participants': [m.senderId],
+        'lastMessage': '[note]',
+        'lastMessageTime': FieldValue.serverTimestamp(),
+        'lastMessageSenderId': m.senderId,
+        'lastMessageClientTs': m.clientTs,
+        'hiddenFor': FieldValue.delete(),
+      }, SetOptions(merge: true));
+    } catch (e) {
+      debugPrint('self chat entry: $e');
+    }
   }
 
   // ── Reading (local only) ───────────────────────────────────────────────────
@@ -329,6 +406,10 @@ class ChatRepository {
 
     await _db.insertIfAbsent(message);
     _notify(convId);
+    if (!isGroup && isSelfChat(convId)) {
+      await _keepSelf(message);
+      return await _db.getMessage(message.id) ?? message;
+    }
     // Storage only relays the file: it is deleted once all of these have it.
     final others = recipients.where((r) => r != me);
     unawaited(MediaRelay.track(mediaUrl, others));
@@ -354,6 +435,49 @@ class ChatRepository {
     _notify(m.convId);
   }
 
+  /// Moves a scheduled message that has not gone out yet to [at] (at or
+  /// before now = "Send now"). The waiting copy is taken back and the
+  /// message sealed again with its new time, so every phone (also older app
+  /// versions) shows it as an ordinary message once it arrives.
+  Future<void> reschedule(MessageModel m, DateTime at) async {
+    await ensureReady();
+    final now = DateTime.now();
+    final sendNow = !at.isAfter(now.add(const Duration(seconds: 20)));
+    final ms = (sendNow ? now : at).millisecondsSinceEpoch;
+    final ref = _fs.collection('scheduledMessages').doc(m.id);
+    // Taken back only if the server has not sent it in the meantime.
+    final recipients = await _fs.runTransaction<List<String>?>((tx) async {
+      final snap = await tx.get(ref);
+      if (!snap.exists) return null;
+      tx.delete(ref);
+      return List<String>.from(snap.data()?['recipients'] ?? const []);
+    });
+    if (recipients == null || recipients.isEmpty) return;
+    final extra = {...m.extra}..remove('sched');
+    if (!sendNow) extra['sched'] = ms;
+    await _db.updateFields(m.id, {
+      'ts': ms,
+      'client_ts': ms,
+      'extra': jsonEncode(extra),
+      'status': 0,
+    });
+    _notify(m.convId);
+    final fresh = await _db.getMessage(m.id);
+    if (fresh != null) await _push(fresh, recipients);
+  }
+
+  /// This phone's scheduled messages that have not gone out yet, in [convId]
+  /// (or in every chat), soonest first.
+  Future<List<MessageModel>> scheduled([String? convId]) async {
+    await ensureReady();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final rows = await _db.outgoingAfter(uid, now, convId: convId);
+    return [
+      for (final m in rows)
+        if (m.extra['sched'] is int && (m.extra['sched'] as int) > now) m,
+    ];
+  }
+
   /// Re-sends a message whose upload failed.
   Future<void> retry(MessageModel message, List<String> recipients) async {
     await ensureReady();
@@ -362,9 +486,85 @@ class ChatRepository {
     unawaited(_push(message, recipients));
   }
 
+  bool _resending = false;
+
+  /// How often a failed message is tried again by itself before it waits
+  /// for the user to tap it.
+  static const int _maxAutoRetries = 6;
+
+  /// Messages that could not be sent (no connection, an upload that broke
+  /// off) go out again by themselves: when the connection comes back, when
+  /// the app is opened and after a restart. Older than three days, or tried
+  /// too often, they wait for the user to tap retry.
+  Future<void> resendFailed() async {
+    if (_resending) return;
+    _resending = true;
+    try {
+      await ensureReady();
+      final me = uid;
+      final since = DateTime.now()
+          .subtract(const Duration(days: 3))
+          .millisecondsSinceEpoch;
+      final failed = await _db.failedOutgoing(me, since);
+      final groups = <String, List<String>?>{};
+      for (final m in failed) {
+        if (m.isDeleted) continue;
+        final key = 'autoretry_${m.id}';
+        final tries = int.tryParse(await _db.getValue(key) ?? '') ?? 0;
+        if (tries >= _maxAutoRetries) continue;
+        await _db.setValue(key, '${tries + 1}');
+        final List<String>? recipients;
+        if (m.isGroup) {
+          recipients = groups.containsKey(m.convId)
+              ? groups[m.convId]
+              : groups[m.convId] = await _groupRecipients(m.convId, me);
+        } else {
+          recipients = m.convId.split('_').where((u) => u != me).toList();
+        }
+        if (recipients == null || recipients.isEmpty) continue;
+        await _db.updateFields(m.id, {'status': 0});
+        _notify(m.convId);
+        // One at a time: a dozen uploads at once would all crawl.
+        await _push(m, recipients);
+      }
+    } catch (e) {
+      debugPrint('resend failed messages: $e');
+    } finally {
+      _resending = false;
+    }
+  }
+
+  Future<List<String>?> _groupRecipients(String groupId, String me) async {
+    try {
+      final snap = await _convDoc(groupId, true).get();
+      final members = List<String>.from(
+        (snap.data()?['members'] as List?) ?? const [],
+      );
+      if (!members.contains(me)) return null; // left the group meanwhile
+      return members.where((u) => u != me).toList();
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Upload progress of media being sent, by message id: 0..1 while
   /// uploading, below 0 while preparing (compressing). Absent when idle.
   final ValueNotifier<Map<String, double>> uploads = ValueNotifier(const {});
+
+  /// Download progress of media being fetched, by message id: 0..1.
+  /// Absent when idle (or before the size is known).
+  final ValueNotifier<Map<String, double>> downloads = ValueNotifier(const {});
+
+  void _setDownload(String id, double? value) {
+    final now = downloads.value[id];
+    // Whole percents only: a 40 MB file would otherwise rebuild the bubble
+    // thousands of times.
+    if (value != null && now != null && (value - now).abs() < 0.01) return;
+    if (value == null && now == null) return;
+    final next = {...downloads.value};
+    value == null ? next.remove(id) : next[id] = value;
+    downloads.value = next;
+  }
 
   void _setUpload(String id, double? value) {
     final next = {...uploads.value};
@@ -422,13 +622,22 @@ class ChatRepository {
         chatId: m.convId,
         key: key,
         onProgress: (v) => _setUpload(m.id, v),
+        memory: UploadMemory(
+          read: () async {
+            final v = await _db.getValue('upload_${m.id}');
+            return (v == null || v.isEmpty) ? null : v;
+          },
+          write: (v) => _db.setValue('upload_${m.id}', v ?? ''),
+        ),
       );
+      // A resumed upload keeps the key it was sealed with.
+      final fileKey = unb64(sent.key);
       String? thumbUrl;
       final thumb = localThumbPath(m);
       if (m.type == MessageType.video && thumb != null) {
         thumbUrl = await storage.uploadEncryptedBytes(
           bytes: await File(thumb).readAsBytes(),
-          key: key,
+          key: fileKey,
           folder: folder,
           chatId: m.convId,
         );
@@ -457,6 +666,13 @@ class ChatRepository {
   }
 
   Future<void> _push(MessageModel m, List<String> allRecipients) async {
+    // A group with nobody else left in it: like WhatsApp, the message is
+    // kept here and counts as sent (there is no one to deliver it to).
+    if (m.isGroup && allRecipients.isEmpty) {
+      await _db.updateFields(m.id, {'status': 1});
+      _notify(m.convId);
+      return;
+    }
     try {
       m = await _uploadIfNeeded(m, allRecipients);
       // End-to-end encryption: the payload is sealed with a one-off key, and
@@ -636,9 +852,7 @@ class ChatRepository {
     await ensureReady();
     _live.add(convId);
     final watermark = await _db.syncTs(convId);
-    final sub = _newerThan(convId, isGroup, watermark).snapshots().listen((
-      snap,
-    ) {
+    final sub = _newerThan(convId, isGroup, watermark).live().listen((snap) {
       final docs = snap.docChanges
           .where((c) => c.type != DocumentChangeType.removed)
           .map((c) => c.doc)
@@ -820,13 +1034,16 @@ class ChatRepository {
           }
         }
         if (maxIncomingClientTs > 0) {
+          // The time goes with the watermark, for the sender's Message info.
           if (isGroup) {
             batch.update(_convDoc(convId, true), {
               'delivered.$me': maxIncomingClientTs,
+              'deliveredAt.$me': FieldValue.serverTimestamp(),
             });
           } else {
             batch.set(_convDoc(convId, false), {
               'delivered': {me: maxIncomingClientTs},
+              'deliveredAt': {me: FieldValue.serverTimestamp()},
             }, SetOptions(merge: true));
           }
         }
@@ -885,16 +1102,19 @@ class ChatRepository {
       // Read receipts off: still clear my unread count and confirm delivery,
       // but do not tell the sender it was read.
       final tellRead = AppSettings.instance.readReceipts && latest > 0;
+      final at = FieldValue.serverTimestamp();
       if (isGroup) {
         await _convDoc(convId, true).update({
           'unreadCount.$me': 0,
           if (tellRead) 'read.$me': latest,
+          if (tellRead) 'readAt.$me': at,
           if (latest > 0) 'delivered.$me': latest,
         });
       } else {
         await _convDoc(convId, false).set({
           'unreadCount': {me: 0},
           if (tellRead) 'read': {me: latest},
+          if (tellRead) 'readAt': {me: at},
           if (latest > 0) 'delivered': {me: latest},
         }, SetOptions(merge: true));
       }
@@ -944,6 +1164,87 @@ class ChatRepository {
 
   static Map<String, int> intMap(Object? raw) => _intMap(raw);
 
+  // ── Receipt times (Message info) ───────────────────────────────────────────
+  //
+  // The chat document only says how far each person has received / read
+  // ("up to message X"), and when that last moved. This phone keeps a short
+  // history of those moves per chat, so Message info can say when a given
+  // message was delivered and read.
+
+  static Map<String, DateTime> _timeMap(Object? raw) => {
+    if (raw is Map)
+      for (final e in raw.entries)
+        if (e.value is Timestamp)
+          e.key.toString(): (e.value as Timestamp).toDate(),
+  };
+
+  final Map<String, Map<String, dynamic>> _receiptHistory = {};
+
+  Future<Map<String, dynamic>> _receipts(String convId) async {
+    final cached = _receiptHistory[convId];
+    if (cached != null) return cached;
+    Map<String, dynamic> map = {};
+    try {
+      final raw = await _db.getValue('rcpt_$convId');
+      if (raw != null) map = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+    } catch (_) {}
+    return _receiptHistory[convId] = map;
+  }
+
+  /// Records where the watermarks in a chat / group document stand now.
+  Future<void> noteReceipts(String convId, Map<String, dynamic> doc) async {
+    try {
+      await ensureReady();
+      final history = await _receipts(convId);
+      final deliveredAt = _timeMap(doc['deliveredAt']);
+      final readAt = _timeMap(doc['readAt']);
+      var changed = false;
+      void add(String who, String kind, int mark, DateTime? server) {
+        final mine = Map<String, dynamic>.from(history[who] as Map? ?? {});
+        final list = [
+          for (final e in (mine[kind] as List?) ?? const [])
+            if (e is List && e.length == 2) [e[0], e[1]],
+        ];
+        if (list.isNotEmpty && (list.last[0] as num) >= mark) return;
+        list.add([mark, (server ?? DateTime.now()).millisecondsSinceEpoch]);
+        if (list.length > 100) list.removeRange(0, list.length - 100);
+        mine[kind] = list;
+        history[who] = mine;
+        changed = true;
+      }
+
+      _intMap(
+        doc['delivered'],
+      ).forEach((u, v) => add(u, 'd', v, deliveredAt[u]));
+      _intMap(doc['read']).forEach((u, v) => add(u, 'r', v, readAt[u]));
+      if (changed) await _db.setValue('rcpt_$convId', jsonEncode(history));
+    } catch (e) {
+      debugPrint('receipt history: $e');
+    }
+  }
+
+  /// When [who] received and read message [m] (as far as this phone saw).
+  Future<({DateTime? delivered, DateTime? read})> receiptTimes(
+    MessageModel m,
+    String who,
+  ) async {
+    await ensureReady();
+    final mine = (await _receipts(m.convId))[who];
+    DateTime? first(String kind) {
+      if (mine is! Map) return null;
+      for (final e in (mine[kind] as List?) ?? const []) {
+        if (e is List && (e[0] as num) >= m.clientTs) {
+          return DateTime.fromMillisecondsSinceEpoch((e[1] as num).toInt());
+        }
+      }
+      return null;
+    }
+
+    final read = first('r');
+    // Read means delivered too, even if the delivery was never seen.
+    return (delivered: first('d') ?? read, read: read);
+  }
+
   // ── Reactions, edits, poll votes (encrypted control messages) ─────────────
 
   static String _extensionOf(String name) {
@@ -976,8 +1277,12 @@ class ChatRepository {
         });
         return true;
       case 'edit':
-        // Only the author may change their own text message.
-        if (target.senderId != sender || target.type != MessageType.text) {
+        // Only the author may change their own text message (or a photo /
+        // video's caption).
+        if (target.senderId != sender ||
+            (target.type != MessageType.text &&
+                target.type != MessageType.image &&
+                target.type != MessageType.video)) {
           return false;
         }
         final text = ((payload['x'] ?? '') as String).trim();
@@ -995,6 +1300,47 @@ class ChatRepository {
         }
         await _db.updateFields(target.id, {
           'votes': votes.isEmpty ? null : jsonEncode(votes),
+        });
+        return true;
+      case 'check':
+        // A checklist item ticked (v: true) or unticked by [sender].
+        if (!target.isChecklist) return false;
+        final key = (payload['k'] ?? '').toString();
+        if (!target.checklistItems.any((i) => i.key == key)) return false;
+        final done = target.checklistDone;
+        if (payload['v'] == true) {
+          done[key] = sender;
+        } else {
+          done.remove(key);
+        }
+        await _db.updateFields(target.id, {
+          'extra': jsonEncode({...target.extra, 'done': done}),
+        });
+        return true;
+      case 'additem':
+        // Anyone in the chat may add to a checklist.
+        if (!target.isChecklist) return false;
+        final key = (payload['k'] ?? '').toString();
+        final text = (payload['x'] ?? '').toString().trim();
+        final items = target.checklistItems;
+        if (key.isEmpty ||
+            text.isEmpty ||
+            text.length > 200 ||
+            items.length >= 100 ||
+            items.any((i) => i.key == key)) {
+          return false;
+        }
+        final next = [
+          for (final i in items) {'k': i.key, 't': i.text},
+          {'k': key, 't': text},
+        ];
+        await _db.updateFields(target.id, {
+          'extra': jsonEncode({
+            ...target.extra,
+            'it': next,
+            // What older apps show (as poll options).
+            'o': [for (final i in next) i['t']],
+          }),
         });
         return true;
       case 'opened':
@@ -1020,7 +1366,10 @@ class ChatRepository {
 
   /// Decrypts a view-once photo / video into a temporary file (never into
   /// the media folder). Delete it with [closeViewOnce] after viewing.
-  Future<File?> openViewOnce(MessageModel m) async {
+  Future<File?> openViewOnce(
+    MessageModel m, {
+    void Function(double progress)? onProgress,
+  }) async {
     await ensureReady();
     final url = m.imageUrl;
     final key = m.mediaKey;
@@ -1034,7 +1383,7 @@ class ChatRepository {
       ),
     );
     try {
-      if (!await _download(url, enc)) return null;
+      if (!await _download(url, enc, onProgress: onProgress)) return null;
       final keyBytes = unb64(key);
       if (await ChunkedMedia.isChunked(enc)) {
         await ChunkedMedia.open(enc, out, keyBytes);
@@ -1082,6 +1431,27 @@ class ChatRepository {
     return _db.ofTypes(convId, types.map((t) => t.name).toList());
   }
 
+  // ── Shared albums (groups) ────────────────────────────────────────────────
+  //
+  // An album is a message (`extra.kind = 'galbum'`, its title in `t`); a
+  // photo added to it is an ordinary photo message carrying the album's id
+  // in `extra.gal`, so it travels, downloads and backs up like any photo.
+
+  Future<List<MessageModel>> albumsOf(String convId) async {
+    await ensureReady();
+    return _db.withExtra(convId, '"kind":"galbum"');
+  }
+
+  Future<List<MessageModel>> albumPhotos(String convId, String albumId) async {
+    await ensureReady();
+    final all = await _db.withExtra(
+      convId,
+      '"gal":"$albumId"',
+      types: const ['image', 'video'],
+    );
+    return all.where((m) => m.extra['vo'] != true).toList();
+  }
+
   Future<List<MessageModel>> linksOf(String convId) async {
     await ensureReady();
     return _db.withLinks(convId);
@@ -1099,6 +1469,8 @@ class ChatRepository {
     if (await _applyControl(payload, me, target.convId)) {
       _notify(target.convId);
     }
+    // Notes to myself: nobody else to tell.
+    if (!target.isGroup && isSelfChat(target.convId)) return;
     try {
       final ref = _relay(target.convId, target.isGroup).doc();
       final sealed = await E2eService.instance.seal(
@@ -1146,6 +1518,31 @@ class ChatRepository {
     'c': 'edit',
     'id': message.id,
     'x': newText.trim(),
+  }, recipients);
+
+  /// Ticks / unticks one item of a shared checklist.
+  Future<void> checkItem(
+    MessageModel list,
+    String key,
+    bool done,
+    List<String> recipients,
+  ) => _sendControl(list, {
+    'c': 'check',
+    'id': list.id,
+    'k': key,
+    'v': done,
+  }, recipients);
+
+  /// Adds an item to a shared checklist.
+  Future<void> addChecklistItem(
+    MessageModel list,
+    String text,
+    List<String> recipients,
+  ) => _sendControl(list, {
+    'c': 'additem',
+    'id': list.id,
+    'k': DateTime.now().microsecondsSinceEpoch.toRadixString(36),
+    'x': text.trim(),
   }, recipients);
 
   /// Casts (or with an empty list, withdraws) my vote in a poll.
@@ -1517,22 +1914,130 @@ class ChatRepository {
   String? get thumbDirPath => _thumbDir;
 
   /// Downloads [url] into [target] as it arrives. False if it failed.
-  Future<bool> _download(String url, File target) async {
-    final client = http.Client();
-    try {
-      final response = await client.send(http.Request('GET', Uri.parse(url)));
-      if (response.statusCode != 200) return false;
-      final sink = target.openWrite();
-      await response.stream.pipe(sink);
-      return true;
-    } finally {
-      client.close();
+  static const Duration _connectTimeout = Duration(seconds: 25);
+
+  /// No bytes for this long: the connection is dead, start again.
+  static const Duration _stallTimeout = Duration(seconds: 30);
+
+  /// Streams [url] into [target]. A connection that stalls is dropped and
+  /// tried again (three attempts) instead of hanging forever, which used to
+  /// leave a photo spinning until the app was restarted.
+  /// Throws [MediaGoneException] when the file no longer exists.
+  /// Downloads [url] into [target]. With [resume], bytes already in
+  /// [target] (from an earlier, broken try) are kept and only the rest is
+  /// asked for, so a large file on a poor network does not start over.
+  Future<bool> _download(
+    String url,
+    File target, {
+    void Function(double progress)? onProgress,
+    bool resume = false,
+  }) async {
+    for (var attempt = 0; attempt < 4; attempt++) {
+      if (attempt > 0) {
+        await Future<void>.delayed(Duration(seconds: 2 * attempt * attempt));
+      }
+      final client = http.Client();
+      IOSink? sink;
+      try {
+        final have = resume && target.existsSync() ? await target.length() : 0;
+        final request = http.Request('GET', Uri.parse(url));
+        if (have > 0) request.headers['Range'] = 'bytes=$have-';
+        final response = await client.send(request).timeout(_connectTimeout);
+        if (response.statusCode == 404 || response.statusCode == 403) {
+          throw const MediaGoneException();
+        }
+        if (response.statusCode == 416) {
+          // What we have does not fit the file (changed or already whole):
+          // start clean.
+          if (target.existsSync()) await target.delete();
+          continue;
+        }
+        final partial = response.statusCode == 206 && have > 0;
+        if (response.statusCode != 200 && !partial) continue;
+        // Whole length of the file, if the server says.
+        int? expected;
+        if (partial) {
+          final range = response.headers['content-range'] ?? '';
+          expected = int.tryParse(range.split('/').last);
+          if (expected == null && response.contentLength != null) {
+            expected = have + response.contentLength!;
+          }
+        } else {
+          expected = response.contentLength;
+        }
+        sink = target.openWrite(
+          mode: partial ? FileMode.append : FileMode.write,
+        );
+        var received = partial ? have : 0;
+        var stream = response.stream.timeout(_stallTimeout);
+        final total = expected ?? 0;
+        if (onProgress != null && total > 0) {
+          onProgress((received / total).clamp(0.0, 1.0));
+          stream = stream.map((chunk) {
+            received += chunk.length;
+            onProgress((received / total).clamp(0.0, 1.0));
+            return chunk;
+          });
+        }
+        await sink.addStream(stream);
+        await sink.close();
+        sink = null;
+        if (expected != null && await target.length() != expected) {
+          if (await target.length() > expected) await target.delete();
+          continue;
+        }
+        return true;
+      } on MediaGoneException {
+        rethrow;
+      } catch (e) {
+        debugPrint('download attempt ${attempt + 1} failed: $e');
+      } finally {
+        try {
+          await sink?.close();
+        } catch (_) {}
+        client.close();
+      }
     }
+    return false;
+  }
+
+  /// The partly downloaded (still encrypted) file of message [id]. Pieces
+  /// left for more than a week are cleared on the way.
+  Future<File> _partialFor(String id) async {
+    final dir = Directory(p.join(_mediaDir!, '.partial'));
+    if (!dir.existsSync()) {
+      dir.createSync(recursive: true);
+    } else {
+      final old = DateTime.now().subtract(const Duration(days: 7));
+      try {
+        for (final f in dir.listSync().whereType<File>()) {
+          if (f.statSync().modified.isBefore(old)) f.deleteSync();
+        }
+      } catch (_) {}
+    }
+    return File(p.join(dir.path, '$id.enc'));
   }
 
   Future<Uint8List?> _fetch(String url) async {
-    final response = await http.get(Uri.parse(url));
-    return response.statusCode == 200 ? response.bodyBytes : null;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) {
+        await Future<void>.delayed(Duration(seconds: 2 * attempt * attempt));
+      }
+      try {
+        final response = await http
+            .get(Uri.parse(url))
+            .timeout(const Duration(seconds: 45));
+        if (response.statusCode == 404 || response.statusCode == 403) {
+          throw const MediaGoneException();
+        }
+        if (response.statusCode == 200) return response.bodyBytes;
+      } on MediaGoneException {
+        rethrow;
+      } catch (e) {
+        debugPrint('fetch attempt ${attempt + 1} failed: $e');
+      }
+    }
+    return null;
   }
 
   /// Fetches and decrypts an encrypted video thumbnail (once).
@@ -1555,6 +2060,7 @@ class ChatRepository {
       if (m.senderId != uid) unawaited(MediaRelay.received(url, uid));
       return path;
     } catch (e) {
+      // Including MediaGoneException: the bubble keeps its video icon.
       debugPrint('thumbnail download failed: $e');
       return null;
     } finally {
@@ -1565,9 +2071,40 @@ class ChatRepository {
   /// Downloads a message's media into app storage (once) and remembers it.
   /// End-to-end encrypted media is decrypted on the way in, so the file on
   /// the device is the real photo / video.
-  Future<String?> downloadMedia(MessageModel m) async {
+  Future<String?> downloadMedia(
+    MessageModel m, {
+    void Function(double progress)? onProgress,
+  }) async {
     // View once is opened with [openViewOnce] only.
     if (m.extra['vo'] == true) return null;
+    final existing = localFilePath(m);
+    if (existing != null) return existing;
+    final running = _downloading.contains(m.id);
+    if (!running) {
+      _failed.remove(m.id);
+      _notify(m.convId); // the bubble shows the spinner now
+    }
+    String? path;
+    var gone = false;
+    try {
+      path = await _downloadMedia(m, onProgress: onProgress);
+    } on MediaGoneException {
+      gone = true;
+    }
+    if (path == null && !running && localFilePath(m) == null) {
+      final fresh = await _db.getMessage(m.id);
+      if (fresh == null || localFilePath(fresh) == null) {
+        _failed[m.id] = (at: DateTime.now(), gone: gone);
+        _notify(m.convId); // spinner → retry / "not available"
+      }
+    }
+    return path;
+  }
+
+  Future<String?> _downloadMedia(
+    MessageModel m, {
+    void Function(double progress)? onProgress,
+  }) async {
     final existing = localFilePath(m);
     if (existing != null) return existing;
     final url = m.imageUrl;
@@ -1580,6 +2117,11 @@ class ChatRepository {
       final fresh = await _db.getMessage(m.id);
       return fresh == null ? null : localFilePath(fresh);
     }
+    void progress(double v) {
+      onProgress?.call(v);
+      _setDownload(m.id, v);
+    }
+
     try {
       await ensureReady();
       final ext = switch (m.type) {
@@ -1597,13 +2139,19 @@ class ChatRepository {
       final target = File(p.join(_mediaDir!, name));
       target.parent.createSync(recursive: true);
       final tmp = File('${target.path}.part');
+      if (tmp.existsSync()) await tmp.delete();
 
       final key = m.mediaKey;
       if (key != null && key.isNotEmpty) {
         // Straight to disk: a large document never sits in memory whole.
-        final enc = File('${target.path}.enc');
+        // Kept under the message's id between tries, so a broken download
+        // carries on where it stopped (even after the app restarts).
+        final enc = await _partialFor(m.id);
+        var done = false;
         try {
-          if (!await _download(url, enc)) return null;
+          if (!await _download(url, enc, onProgress: progress, resume: true)) {
+            return null;
+          }
           final keyBytes = unb64(key);
           if (await ChunkedMedia.isChunked(enc)) {
             await ChunkedMedia.open(enc, tmp, keyBytes);
@@ -1615,21 +2163,16 @@ class ChatRepository {
             );
             await tmp.writeAsBytes(plain, flush: true);
           }
+          done = true;
+        } catch (_) {
+          // Gone from the server, or bad bytes: the next try starts clean.
+          done = true;
+          rethrow;
         } finally {
-          if (enc.existsSync()) await enc.delete();
+          if (done && enc.existsSync()) await enc.delete();
         }
       } else {
-        final client = http.Client();
-        try {
-          final response = await client.send(
-            http.Request('GET', Uri.parse(url)),
-          );
-          if (response.statusCode != 200) return null;
-          final sink = tmp.openWrite();
-          await response.stream.pipe(sink);
-        } finally {
-          client.close();
-        }
+        if (!await _download(url, tmp, onProgress: progress)) return null;
       }
       await tmp.rename(target.path);
       await _db.updateFields(m.id, {'local_path': name});
@@ -1639,12 +2182,16 @@ class ChatRepository {
         unawaited(MediaRelay.received(url, uid));
         unawaited(MediaRelay.received(m.thumbnailUrl, uid));
       }
+      _failed.remove(m.id);
       return target.path;
+    } on MediaGoneException {
+      rethrow;
     } catch (e) {
       debugPrint('media download failed: $e');
       return null;
     } finally {
       _downloading.remove(m.id);
+      _setDownload(m.id, null);
     }
   }
 
@@ -1719,4 +2266,10 @@ class StoredFile {
     required this.time,
     required this.starred,
   });
+}
+
+/// The file was deleted from the server (or its link revoked): it cannot be
+/// downloaded any more and the sender has to send it again.
+class MediaGoneException implements Exception {
+  const MediaGoneException();
 }

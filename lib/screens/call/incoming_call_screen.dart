@@ -1,3 +1,4 @@
+import '../../config/system_bars.dart';
 import 'package:amigos/l10n/l10n.dart';
 import '../../services/call_log.dart';
 import 'dart:async';
@@ -11,6 +12,7 @@ import '../../models/user_model.dart';
 import '../../services/call_service.dart';
 import '../../services/notification_service.dart';
 import '../../services/permission_service.dart';
+import '../../services/pip_service.dart';
 import '../../widgets/call/slide_to_answer.dart';
 import '../../widgets/common/animations.dart';
 import 'active_call_screen.dart';
@@ -49,6 +51,9 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
     super.initState();
     // The in-app screen replaces the ringing notification.
     NotificationService.instance.dismissCallNotification(widget.call.id);
+    // ...so the screen rings itself, until answered, declined or gone.
+    unawaited(PipService.startRingtone());
+    unawaited(CallService.markRinging(widget.call.id));
     // Token and server connection ready before "Answer" is tapped.
     CallPrep.warmUp(widget.call.roomName);
 
@@ -81,13 +86,21 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
   }
 
   void _close() {
+    unawaited(PipService.stopRingtone());
     if (_closed || !mounted) return;
-    _closed = true;
-    Navigator.of(context).maybePop();
+    // setState first: the PopScope below only lets the screen close once it
+    // has been rebuilt with canPop: true (maybePop used to be refused, and
+    // the screen stayed up, frozen, after Decline).
+    setState(() => _closed = true);
+    final nav = Navigator.of(context);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && nav.canPop()) nav.pop();
+    });
   }
 
   Future<void> _acceptCall() async {
     if (_busy || _closed) return;
+    unawaited(PipService.stopRingtone());
     setState(() => _busy = true);
 
     final granted = _isVideo
@@ -100,7 +113,10 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
     }
 
     try {
-      await _callService.updateCallStatus(widget.call.id, CallStatus.accepted);
+      // Offline the answer could never reach the caller: say so.
+      await _callService
+          .updateCallStatus(widget.call.id, CallStatus.accepted)
+          .timeout(const Duration(seconds: 8));
       unawaited(CallLog.answered(widget.call.id));
     } catch (_) {
       if (!mounted) return;
@@ -129,12 +145,15 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
 
   Future<void> _declineCall() async {
     if (_busy || _closed) return;
+    unawaited(PipService.stopRingtone());
     setState(() => _busy = true);
     unawaited(CallLog.declined(widget.call.id));
     try {
       // Declining a group call only dismisses it for me.
       if (!widget.call.isGroup) {
-        await _callService.declineCall(widget.call.id);
+        await _callService
+            .declineCall(widget.call.id)
+            .timeout(const Duration(seconds: 4));
       }
     } catch (_) {}
     _close();
@@ -145,6 +164,7 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
     NotificationService.instance.answerCallRequest.removeListener(
       _onAnswerRequest,
     );
+    unawaited(PipService.stopRingtone());
     _ringTimer?.cancel();
     _callSubscription?.cancel();
     super.dispose();
@@ -160,7 +180,7 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
       // Back must not silently leave a ringing call behind.
       canPop: _closed,
       child: AnnotatedRegion<SystemUiOverlayStyle>(
-        value: SystemUiOverlayStyle.light,
+        value: SystemBars.light,
         child: Scaffold(
           body: Container(
             width: double.infinity,

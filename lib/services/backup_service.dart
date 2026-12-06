@@ -3,6 +3,7 @@ import 'user_cache.dart';
 import 'background.dart';
 import 'app_settings.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:io';
@@ -19,9 +20,13 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/post_model.dart';
 import 'aes_cbc.dart';
 import 'chat_repository.dart';
 import 'local_db.dart';
+import 'secure_media.dart';
+import 'storage_service.dart';
+import 'story_service.dart';
 
 class BackupInfo {
   final DateTime at;
@@ -468,6 +473,13 @@ class BackupService {
 
       final media = await _syncMediaToDrive(token, include, onStatus);
 
+      // Always, whatever is switched on: the profile photo and highlights.
+      try {
+        await _backupProfileExtras(token, onStatus);
+      } catch (e) {
+        debugPrint('profile photo / highlights backup failed: $e');
+      }
+
       final now = DateTime.now();
       await (await _prefs).setInt(
         'backup_last_at_$_uid',
@@ -561,10 +573,14 @@ class BackupService {
       headers: _auth(token),
     );
     _check(res, 'download');
+    Map<String, dynamic>? profile;
     final result = await _restoreWithKey(
       res.bodyBytes,
       password: password,
-      onProfile: onProfile,
+      onProfile: (p) {
+        profile = p;
+        onProfile?.call(p);
+      },
     );
 
     // Photos / videos / stickers that were backed up come back too.
@@ -603,7 +619,350 @@ class BackupService {
       }
       ChatRepository.instance.notifyAll();
     }
+
+    try {
+      await _restoreProfileExtras(
+        token,
+        result.key,
+        onStatus: onStatus,
+        onPhoto: (ref) =>
+            onProfile?.call({...?profile, 'photo': ref, 'photoRestored': true}),
+      );
+    } catch (e) {
+      debugPrint('profile photo / highlights restore failed: $e');
+    }
     return result.added;
+  }
+
+  // ── Profile photo and highlights (always backed up) ────────────────────────
+  //
+  // In the app's Drive folder, each encrypted with the backup key:
+  //   p_profile_photo      the current profile photo (replaced when it changes)
+  //   h_index              the highlights: titles and their stories' details
+  //   h_<key>_<story>[_t]  each highlight story's photo / video (and cover)
+  // The key's fingerprint is in the media names, so after a password change
+  // everything is uploaded again under the new key and the rest removed.
+
+  static const String _photoFile = 'p_profile_photo';
+  static const String _highlightIndex = 'h_index';
+
+  /// Files in the Drive backup whose name starts with [prefix]:
+  /// name → (id, appProperties).
+  Future<Map<String, ({String id, Map<String, dynamic> props})>> _listDrive(
+    String token,
+    String prefix,
+  ) async {
+    final found = <String, ({String id, Map<String, dynamic> props})>{};
+    String? page;
+    do {
+      final uri = Uri.parse(_driveApi).replace(
+        queryParameters: {
+          'spaces': 'appDataFolder',
+          'q': "name contains '$prefix' and trashed = false",
+          'pageSize': '1000',
+          'fields': 'nextPageToken,files(id,name,appProperties)',
+          'pageToken': ?page,
+        },
+      );
+      final res = await http.get(uri, headers: _auth(token));
+      _check(res, 'list backup files');
+      final body = jsonDecode(res.body) as Map<String, dynamic>;
+      for (final f in (body['files'] as List? ?? const [])) {
+        final name = (f['name'] ?? '') as String;
+        if (!name.startsWith(prefix)) continue;
+        found[name] = (
+          id: f['id'] as String,
+          props: Map<String, dynamic>.from(
+            (f['appProperties'] as Map?) ?? const {},
+          ),
+        );
+      }
+      page = body['nextPageToken'] as String?;
+    } while (page != null);
+    return found;
+  }
+
+  Future<Uint8List?> _downloadDrive(String token, String id) async {
+    final res = await http.get(
+      Uri.parse('$_driveApi/$id?alt=media'),
+      headers: _auth(token),
+    );
+    if (res.statusCode != 200 || res.bodyBytes.length < 17) return null;
+    return res.bodyBytes;
+  }
+
+  Future<void> _deleteDrive(String token, String id) async {
+    try {
+      await http.delete(Uri.parse('$_driveApi/$id'), headers: _auth(token));
+    } catch (_) {}
+  }
+
+  static String _short(List<int> bytes) =>
+      sha1.convert(bytes).toString().substring(0, 12);
+
+  Future<void> _backupProfileExtras(
+    String token,
+    void Function(String status)? onStatus,
+  ) async {
+    final key = await _currentKey();
+    final keyId = _short(key);
+
+    // ── The profile photo: one file, the latest photo.
+    final photos = await _listDrive(token, 'p_');
+    final saved = photos[_photoFile];
+    final me = await UserCache.instance.get(_uid);
+    final ref = me?.profilePic ?? '';
+    if (!SecureMedia.isEncrypted(ref)) {
+      if (saved != null) await _deleteDrive(token, saved.id);
+    } else {
+      final version = _short(utf8.encode('$ref|$keyId'));
+      if (saved?.props['v'] != version) {
+        onStatus?.call('Backing up profile photo…');
+        final plain = await SecureMedia.bytes(ref);
+        await _uploadToDrive(
+          token,
+          name: _photoFile,
+          bytes: await aesSealInBackground(plain, key),
+          existingId: saved?.id,
+          properties: {'v': version},
+        );
+      }
+    }
+
+    // ── Highlights: their stories' details, and each story's media.
+    final lists = await FirebaseFirestore.instance
+        .collection('highlights')
+        .doc(_uid)
+        .collection('list')
+        .get();
+    final index = <Map<String, Object?>>[];
+    final media = <String, String>{}; // Drive name → encrypted reference
+    for (final h in lists.docs) {
+      final ids = List<String>.from(h.data()['storyIds'] ?? const []);
+      final stories = <Map<String, Object?>>[];
+      for (final story in await StoryService.instance.byIds(ids)) {
+        if (story.userId != _uid) continue;
+        String? mediaName, thumbName;
+        if (story.imageUrl.isNotEmpty) {
+          mediaName = 'h_${keyId}_${story.id}';
+          media[mediaName] = story.imageUrl;
+        }
+        final thumb = story.thumbnailUrl;
+        if (thumb != null && thumb.isNotEmpty) {
+          thumbName = 'h_${keyId}_${story.id}_t';
+          media[thumbName] = thumb;
+        }
+        stories.add({
+          'id': story.id,
+          'createdAt': story.createdAt.millisecondsSinceEpoch,
+          'description': story.description,
+          'text': story.text,
+          'bg': story.bg,
+          'font': story.font,
+          'video': story.isVideo,
+          'stickers': story.stickers,
+          'media': mediaName,
+          'thumb': thumbName,
+        });
+      }
+      if (stories.isEmpty) continue;
+      final created = h.data()['createdAt'];
+      index.add({
+        'title': (h.data()['title'] ?? '').toString(),
+        'createdAt': created is Timestamp
+            ? created.millisecondsSinceEpoch
+            : DateTime.now().millisecondsSinceEpoch,
+        'stories': stories,
+      });
+    }
+
+    final onDrive = await _listDrive(token, 'h_');
+    final indexFile = onDrive.remove(_highlightIndex);
+    final names = media.keys.where((n) => !onDrive.containsKey(n)).toList();
+    for (var i = 0; i < names.length; i++) {
+      onStatus?.call('Backing up highlights ${i + 1} of ${names.length}…');
+      try {
+        final plain = await SecureMedia.bytes(media[names[i]]!, story: true);
+        await _uploadToDrive(
+          token,
+          name: names[i],
+          bytes: await aesSealInBackground(plain, key),
+        );
+      } catch (e) {
+        // Left out of the index below, so a restore does not look for it.
+        debugPrint('highlight media skipped (${names[i]}): $e');
+        media.remove(names[i]);
+      }
+    }
+    for (final h in index) {
+      for (final s in (h['stories'] as List).cast<Map<String, Object?>>()) {
+        if (!media.containsKey(s['media'])) s['media'] = null;
+        if (!media.containsKey(s['thumb'])) s['thumb'] = null;
+      }
+    }
+    if (index.isEmpty) {
+      if (indexFile != null) await _deleteDrive(token, indexFile.id);
+    } else {
+      final json = Uint8List.fromList(utf8.encode(jsonEncode(index)));
+      await _uploadToDrive(
+        token,
+        name: _highlightIndex,
+        bytes: await aesSealInBackground(json, key),
+        existingId: indexFile?.id,
+      );
+    }
+    // Media of highlights that are gone (or of an older key).
+    for (final e in onDrive.entries) {
+      if (!media.containsKey(e.key)) await _deleteDrive(token, e.value.id);
+    }
+  }
+
+  /// Puts back the profile photo (only when the profile has none that still
+  /// opens) and highlights whose stories are gone. [onPhoto] gets the
+  /// re-uploaded photo's reference.
+  Future<void> _restoreProfileExtras(
+    String token,
+    Uint8List key, {
+    void Function(String status)? onStatus,
+    void Function(String ref)? onPhoto,
+  }) async {
+    final db = FirebaseFirestore.instance;
+    final users = db.collection('users').doc(_uid);
+
+    // ── Profile photo.
+    final photos = await _listDrive(token, 'p_');
+    final saved = photos[_photoFile];
+    if (saved != null) {
+      final current = SecureMedia.readPhoto(
+        (await users.get(const GetOptions(source: Source.server))).data() ??
+            const {},
+      );
+      var fine = false;
+      if (current.isNotEmpty) {
+        try {
+          await SecureMedia.bytes(current).timeout(const Duration(seconds: 30));
+          fine = true;
+        } catch (_) {}
+      }
+      if (!fine) {
+        final sealed = await _downloadDrive(token, saved.id);
+        if (sealed != null) {
+          onStatus?.call('Restoring profile photo…');
+          final plain = await aesOpenInBackground(sealed, key);
+          final ref = await SecureMedia.upload(
+            plain,
+            'profile_pictures/$_uid/${DateTime.now().millisecondsSinceEpoch}.enc',
+          );
+          await users.set(
+            SecureMedia.photoFields(ref, oldField: 'profilePic'),
+            SetOptions(merge: true),
+          );
+          UserCache.instance.invalidate();
+          unawaited(StorageService().deleteOtherProfilePictures(_uid, ref));
+          onPhoto?.call(ref);
+        }
+      }
+    }
+
+    // ── Highlights.
+    final onDrive = await _listDrive(token, 'h_');
+    final indexFile = onDrive[_highlightIndex];
+    if (indexFile == null) return;
+    final sealedIndex = await _downloadDrive(token, indexFile.id);
+    if (sealedIndex == null) return;
+    final index =
+        (jsonDecode(utf8.decode(await aesOpenInBackground(sealedIndex, key)))
+                as List)
+            .cast<Map<String, dynamic>>();
+
+    final lists = db.collection('highlights').doc(_uid).collection('list');
+    final existing = {
+      for (final d in (await lists.get()).docs)
+        (d.data()['title'] ?? '').toString(): d,
+    };
+    final stories = db.collection('stories');
+
+    Future<String?> reupload(String? name, String path) async {
+      final file = name == null ? null : onDrive[name];
+      if (file == null) return null;
+      final sealed = await _downloadDrive(token, file.id);
+      if (sealed == null) return null;
+      return SecureMedia.upload(await aesOpenInBackground(sealed, key), path);
+    }
+
+    for (var i = 0; i < index.length; i++) {
+      final h = index[i];
+      final title = (h['title'] ?? '').toString();
+      final there = existing[title];
+      if (there != null) {
+        final ids = List<String>.from(there.data()['storyIds'] ?? const []);
+        final alive = await StoryService.instance.byIds(ids);
+        if (ids.isNotEmpty && alive.length == ids.length) continue;
+      }
+      onStatus?.call('Restoring highlights ${i + 1} of ${index.length}…');
+      final ids = <String>[];
+      var cover = '';
+      for (final s in (h['stories'] as List).cast<Map<String, dynamic>>()) {
+        // Still on the server: kept as it is.
+        final old = await stories.doc(s['id'] as String).get();
+        if (old.exists && old.data()?['userId'] == _uid) {
+          ids.add(old.id);
+          final kept = PostModel.fromMap(old.data()!, old.id);
+          if (!kept.isText) cover = kept.coverUrl;
+          continue;
+        }
+        final doc = stories.doc();
+        final mediaRef = await reupload(
+          s['media'] as String?,
+          'story_images/$_uid/${doc.id}.enc',
+        );
+        final thumbRef = await reupload(
+          s['thumb'] as String?,
+          'story_images/$_uid/${doc.id}_t.enc',
+        );
+        final text = (s['text'] ?? '').toString();
+        if (mediaRef == null && text.isEmpty) continue; // nothing to show
+        await doc.set({
+          'userId': _uid,
+          if (mediaRef != null) ...{
+            'media': mediaRef,
+            'mediaVideo': s['video'] == true,
+            'thumb': ?thumbRef,
+          } else ...{
+            'text': text,
+            'bg': s['bg'] ?? 0,
+            'font': s['font'] ?? 0,
+          },
+          'description': (s['description'] ?? '').toString(),
+          'keep': true,
+          'audience': 'friends',
+          if ((s['stickers'] as List?)?.isNotEmpty ?? false)
+            'stickers': s['stickers'],
+          // Its original time: an old story must not show up in the Story
+          // tab as if it were new.
+          'createdAt': Timestamp.fromMillisecondsSinceEpoch(
+            (s['createdAt'] as num).toInt(),
+          ),
+        });
+        ids.add(doc.id);
+        if (mediaRef != null) {
+          cover = s['video'] == true ? (thumbRef ?? '') : mediaRef;
+        }
+      }
+      if (ids.isEmpty) continue;
+      if (there != null) {
+        await there.reference.update({'storyIds': ids, 'cover': cover});
+      } else {
+        await lists.add({
+          'title': title,
+          'storyIds': ids,
+          'cover': cover,
+          'createdAt': Timestamp.fromMillisecondsSinceEpoch(
+            (h['createdAt'] as num).toInt(),
+          ),
+        });
+      }
+    }
   }
 
   // ── Backup file (save anywhere) ────────────────────────────────────────────
@@ -663,6 +1022,12 @@ class BackupService {
       for (final row in await LocalDb.instance.exportConvMeta())
         Map<String, Object?>.from(row),
     ];
+    // Call history lives only on the phone: it travels with the chats.
+    final calls = [
+      if (parts.contains('chats'))
+        for (final row in await LocalDb.instance.exportCalls())
+          Map<String, Object?>.from(row),
+    ];
     // Name, username and photo come back first on a new phone (they fill the
     // sign-up screen while the messages are still restoring).
     final me = await UserCache.instance.get(_uid);
@@ -671,13 +1036,15 @@ class BackupService {
         'profile': {
           'name': me.name,
           'username': me.username,
-          'profilePic': me.profilePic,
+          'photo': me.profilePic,
         },
       'version': 2,
       'uid': _uid,
       'createdAt': DateTime.now().millisecondsSinceEpoch,
       'messages': messages,
       'convMeta': meta,
+      // Ignored by app versions before 1.5.0.
+      if (calls.isNotEmpty) 'calls': calls,
       if (parts.contains('settings'))
         'settings': AppSettings.instance.exportMap(),
     };
@@ -805,6 +1172,16 @@ class BackupService {
         (e) => Map<String, Object?>.from(e as Map),
       ),
     );
+    final calls = data['calls'];
+    if (calls is List) {
+      try {
+        await LocalDb.instance.importCalls(
+          calls.whereType<Map>().map((e) => Map<String, Object?>.from(e)),
+        );
+      } catch (e) {
+        debugPrint('restore calls: $e');
+      }
+    }
     ChatRepository.instance.notifyAll();
 
     final savedSettings = data['settings'];

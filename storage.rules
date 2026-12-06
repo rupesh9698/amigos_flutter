@@ -12,11 +12,15 @@ service firebase.storage {
         (!chatId.matches('.*_.*') || request.auth.uid in chatId.split('_'));
     }
 
-    // Profile photo: anyone signed in can see it, only its owner can change it.
-    match /profile_pictures/{fileName} {
+    // Profile photos, always encrypted (the key is in the profile
+    // document): a new file for every photo, profile_pictures/<uid>/<time>.enc,
+    // so a phone that still has the previous photo's key never meets the new
+    // file under the old address. Only the latest one is kept.
+    match /profile_pictures/{userId}/{fileName} {
       allow read: if isLoggedIn();
-      allow write: if isLoggedIn() &&
-        fileName == request.auth.uid + '.jpg';
+      allow delete: if isLoggedIn() && request.auth.uid == userId;
+      allow create, update: if isLoggedIn() && request.auth.uid == userId &&
+        request.resource.size < 10 * 1024 * 1024;
     }
 
     match /group_pictures/{fileName} {

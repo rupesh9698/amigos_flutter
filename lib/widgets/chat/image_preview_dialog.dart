@@ -1,9 +1,10 @@
+import '../../services/secure_media.dart';
 import 'dart:io';
 
 import 'package:amigos/config/cache_config.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
+import '../media/zoomable_image.dart';
 import '../../services/secure_screen.dart';
 
 class ImagePreviewDialog extends StatefulWidget {
@@ -51,12 +52,9 @@ class ImagePreviewDialogState extends State<ImagePreviewDialog> {
         fit: StackFit.expand, // ← KEY: fills entire screen including zoom area
         children: [
           // ── Zoomable image — takes FULL screen ──────────────────────────
-          InteractiveViewer(
-            panEnabled: true,
-            minScale: 0.5,
-            maxScale: 5.0,
+          // Pinch or double-tap to zoom, over the whole screen.
+          ZoomableImage(
             child: SizedBox.expand(
-              // ← forces full screen bounds
               child: widget.localPath != null
                   ? Image.file(
                       File(widget.localPath!),
@@ -69,7 +67,7 @@ class ImagePreviewDialogState extends State<ImagePreviewDialog> {
                       fit: BoxFit.contain,
                       gaplessPlayback: true,
                     )
-                  : CachedNetworkImage(
+                  : SecureNetworkImage(
                       imageUrl: widget.imageUrl,
                       cacheManager: widget.protected
                           ? ProfileCacheManager.instance

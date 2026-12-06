@@ -1,3 +1,5 @@
+import 'shared_album_card.dart';
+import '../../services/secure_media.dart';
 import 'upload_overlay.dart';
 import '../../config/app_routes.dart';
 import 'package:amigos/l10n/l10n.dart';
@@ -51,6 +53,12 @@ class MessageBubble extends StatelessWidget {
   /// Voting in a poll (the full list of chosen option indexes).
   final ValueChanged<List<int>>? onVote;
 
+  /// Checklist: {'c': 'check', 'k': key, 'v': done} or {'c': 'add'}.
+  final ValueChanged<Map<String, dynamic>>? onChecklist;
+
+  /// A shared album's card was tapped.
+  final VoidCallback? onOpenAlbum;
+
   /// Opens a view-once photo / video (receiver only).
   final VoidCallback? onOpenViewOnce;
 
@@ -85,6 +93,8 @@ class MessageBubble extends StatelessWidget {
     this.myUid = '',
     this.onReactionTap,
     this.onVote,
+    this.onChecklist,
+    this.onOpenAlbum,
     this.onOpenViewOnce,
     this.album,
     this.onAlbumTap,
@@ -110,11 +120,21 @@ class MessageBubble extends StatelessWidget {
       children: [
         card,
         Positioned.fill(
-          child: UploadOverlay(
-            messageId: message.id,
-            failed: status == MessageStatus.failed,
-            onRetry: onRetry,
-            compact: true,
+          // Documents: at the end of the row, where the download button of
+          // a received file sits; centred it covered "40 MB · Tap to open".
+          child: Padding(
+            padding: message.type == MessageType.file
+                ? const EdgeInsets.only(right: 12)
+                : EdgeInsets.zero,
+            child: UploadOverlay(
+              messageId: message.id,
+              failed: status == MessageStatus.failed,
+              onRetry: onRetry,
+              compact: true,
+              alignment: message.type == MessageType.file
+                  ? Alignment.centerRight
+                  : Alignment.center,
+            ),
           ),
         ),
       ],
@@ -135,6 +155,7 @@ class MessageBubble extends StatelessWidget {
     final maxWidth = MediaQuery.sizeOf(context).width * 0.78;
     final viewOnce = message.extra['vo'] == true && !message.isDeleted;
     final isMediaOnly = message.isMedia && !message.isDeleted && !viewOnce;
+    final reacted = message.reactions.isNotEmpty && !message.isDeleted;
 
     return Padding(
       padding: EdgeInsets.only(
@@ -147,114 +168,143 @@ class MessageBubble extends StatelessWidget {
       // what the list happens to wrap this bubble in.
       child: Align(
         alignment: isSent ? Alignment.centerRight : Alignment.centerLeft,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: isSent
-              ? CrossAxisAlignment.end
-              : CrossAxisAlignment.start,
+        // Reactions sit on the bubble's bottom edge (like WhatsApp), not
+        // under it where they looked like a message of their own.
+        child: Stack(
+          clipBehavior: Clip.none,
           children: [
-            ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: maxWidth),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  // Stickers float on the chat, without a bubble.
-                  color: _bare
-                      ? Colors.transparent
-                      : isSent
-                      ? null
-                      : (receivedColor ?? AppColors.chatBubbleReceived),
-                  gradient: isSent && !_bare
-                      ? (sentGradient ?? AppColors.brandGradient)
-                      : null,
-                  borderRadius: _radius,
-                  boxShadow: _bare
-                      ? null
-                      : [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.05),
-                            blurRadius: 3,
-                            offset: const Offset(0, 1),
-                          ),
-                        ],
+            Padding(
+              padding: EdgeInsets.only(bottom: reacted ? 18 : 0),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: maxWidth,
+                  minWidth: reacted ? 76 : 0,
                 ),
-                child: ClipRRect(
-                  borderRadius: _radius,
-                  child: viewOnce
-                      ? _viewOnce()
-                      : album != null && album!.length > 1
-                      ? _albumGrid(context)
-                      : isMediaOnly
-                      ? _buildMedia(context)
-                      : _isAttachment
-                      ? _withUpload(
-                          AttachmentBody(
-                            message: message,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    // Stickers float on the chat, without a bubble.
+                    color: _bare
+                        ? Colors.transparent
+                        : isSent
+                        ? null
+                        : (receivedColor ?? AppColors.chatBubbleReceived),
+                    gradient: isSent && !_bare
+                        ? (sentGradient ?? AppColors.brandGradient)
+                        : null,
+                    borderRadius: _radius,
+                    boxShadow: _bare
+                        ? null
+                        : [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.05),
+                              blurRadius: 3,
+                              offset: const Offset(0, 1),
+                            ),
+                          ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: _radius,
+                    child: viewOnce
+                        ? _viewOnce()
+                        : album != null && album!.length > 1
+                        ? _albumGrid(context)
+                        : message.extra['kind'] == 'galbum' &&
+                              !message.isDeleted
+                        ? SharedAlbumCard(
+                            album: message,
                             isSent: isSent,
                             footer: _footer(),
-                            myUid: myUid,
                             senderLabel: showSenderName ? _senderLabel() : null,
-                            onVote: onVote,
-                          ),
-                        )
-                      : _buildText(),
+                            onOpen: onOpenAlbum,
+                          )
+                        : isMediaOnly
+                        ? _buildMedia(context)
+                        : _isAttachment
+                        ? _withUpload(
+                            AttachmentBody(
+                              message: message,
+                              isSent: isSent,
+                              footer: _footer(),
+                              myUid: myUid,
+                              senderLabel: showSenderName
+                                  ? _senderLabel()
+                                  : null,
+                              onVote: onVote,
+                              onChecklist: onChecklist,
+                            ),
+                          )
+                        : _buildText(),
+                  ),
                 ),
               ),
             ),
-            if (message.reactions.isNotEmpty && !message.isDeleted)
-              _reactionChips(),
+            if (reacted)
+              Positioned(
+                bottom: 0,
+                right: isSent ? 10 : null,
+                left: isSent ? null : 10,
+                child: _reactionChips(),
+              ),
           ],
         ),
       ),
     );
   }
 
-  /// Emoji reactions, grouped: "❤️ 2  👍".
+  /// Emoji reactions in one small pill: the most used (up to three) and
+  /// the total, e.g. "❤️😂 3". Tapping it shows who reacted.
   Widget _reactionChips() {
     final counts = <String, int>{};
     for (final emoji in message.reactions.values) {
       counts[emoji] = (counts[emoji] ?? 0) + 1;
     }
-    final mine = message.reactions[myUid];
-    return Padding(
-      padding: const EdgeInsets.only(top: 3),
-      child: Wrap(
-        spacing: 5,
-        runSpacing: 4,
-        children: [
-          for (final entry in counts.entries)
-            GestureDetector(
-              onTap: onReactionTap == null
-                  ? null
-                  : () => onReactionTap!(entry.key),
-              child: PopSwitcher(
-                child: Container(
-                  key: ValueKey('${entry.key}${entry.value}'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 3,
-                  ),
-                  decoration: BoxDecoration(
-                    color: entry.key == mine
-                        ? AppColors.surfaceTint
-                        : AppColors.surface,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(
-                      color: entry.key == mine
-                          ? AppColors.primary
-                          : AppColors.divider,
-                    ),
-                  ),
-                  child: Text(
-                    entry.value > 1 ? '${entry.key} ${entry.value}' : entry.key,
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: AppColors.textPrimary,
-                    ),
+    final top = counts.keys.toList()
+      ..sort((a, b) => counts[b]!.compareTo(counts[a]!));
+    final total = message.reactions.length;
+    final mine = message.reactions.containsKey(myUid);
+    return GestureDetector(
+      onTap: onReactionTap == null ? null : () => onReactionTap!(top.first),
+      child: PopSwitcher(
+        child: Container(
+          key: ValueKey(message.reactions.toString()),
+          height: 26,
+          padding: const EdgeInsets.symmetric(horizontal: 7),
+          decoration: BoxDecoration(
+            color: mine ? AppColors.surfaceTint : AppColors.surface,
+            borderRadius: BorderRadius.circular(13),
+            border: Border.all(
+              color: mine ? AppColors.primary : AppColors.divider,
+              width: 1,
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.08),
+                blurRadius: 3,
+                offset: const Offset(0, 1),
+              ),
+            ],
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                top.take(3).join(),
+                style: const TextStyle(fontSize: 14, height: 1.1),
+              ),
+              if (total > 1) ...[
+                const SizedBox(width: 3),
+                Text(
+                  '$total',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textSecondary,
                   ),
                 ),
-              ),
-            ),
-        ],
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -290,12 +340,47 @@ class MessageBubble extends StatelessWidget {
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(
-                  opened
-                      ? Icons.radio_button_unchecked_rounded
-                      : Icons.looks_one_outlined,
-                  color: _fg,
-                  size: 22,
+                // While it is being sent: a ring with the percentage.
+                ValueListenableBuilder<Map<String, double>>(
+                  valueListenable: ChatRepository.instance.uploads,
+                  builder: (context, uploads, _) {
+                    final p = isSent ? uploads[message.id] : null;
+                    if (p == null) {
+                      return Icon(
+                        opened
+                            ? Icons.radio_button_unchecked_rounded
+                            : Icons.looks_one_outlined,
+                        color: _fg,
+                        size: 22,
+                      );
+                    }
+                    return Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                            value: p < 0 ? null : p.clamp(0.02, 1.0),
+                            strokeWidth: 2.4,
+                            color: _fg,
+                            backgroundColor: _fg.withValues(alpha: 0.2),
+                          ),
+                        ),
+                        if (p >= 0) ...[
+                          const SizedBox(width: 6),
+                          Text(
+                            '${(p * 100).floor()}%',
+                            style: TextStyle(
+                              color: _fg,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ],
+                    );
+                  },
                 ),
                 const SizedBox(width: 8),
                 Text(
@@ -329,9 +414,11 @@ class MessageBubble extends StatelessWidget {
       final local = repo.localFilePath(m);
       if (local == null &&
           m.isEncryptedMedia &&
-          AppSettings.instance.photos == AutoDownload.always) {
+          AppSettings.instance.photos == AutoDownload.always &&
+          repo.mayAutoDownload(m.id)) {
         repo.downloadMedia(m);
       }
+      final busy = local == null && repo.isDownloading(m.id);
       final extra = i == 3 && items.length > 4 ? items.length - 4 : 0;
       return GestureDetector(
         onTap: () => onAlbumTap?.call(m),
@@ -343,14 +430,26 @@ class MessageBubble extends StatelessWidget {
             children: [
               local == null
                   ? GestureDetector(
-                      onTap: () => repo.downloadMedia(m),
+                      onTap: busy ? null : () => repo.downloadMedia(m),
                       child: ColoredBox(
                         color: isSent
                             ? Colors.white.withValues(alpha: 0.18)
                             : AppColors.surfaceTint,
-                        child: Icon(
-                          Icons.download_for_offline_rounded,
-                          color: AppColors.offline,
+                        child: Center(
+                          child: busy
+                              ? const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : Icon(
+                                  repo.downloadGone(m.id)
+                                      ? Icons.broken_image_outlined
+                                      : Icons.download_for_offline_rounded,
+                                  color: AppColors.offline,
+                                ),
                         ),
                       ),
                     )
@@ -413,6 +512,8 @@ class MessageBubble extends StatelessWidget {
 
   /// A scheduled message that has not gone out yet.
   bool get _waiting {
+    // Only the sender's own copy waits; a received one has arrived.
+    if (!isSent) return false;
     final at = message.extra['sched'];
     return at is int && at > DateTime.now().millisecondsSinceEpoch;
   }
@@ -779,15 +880,24 @@ class MessageBubble extends StatelessWidget {
       if (isVideo) {
         repo.downloadThumbnail(message);
         picture = placeholder(icon: Icons.videocam_rounded);
-      } else if (AppSettings.instance.photos == AutoDownload.always) {
-        repo.downloadMedia(message);
-        picture = placeholder();
       } else {
-        // Auto-download is limited: fetch only when the user asks.
-        picture = GestureDetector(
-          onTap: () => repo.downloadMedia(message),
-          child: placeholder(icon: Icons.download_for_offline_rounded),
-        );
+        if (AppSettings.instance.photos == AutoDownload.always &&
+            repo.mayAutoDownload(message.id)) {
+          repo.downloadMedia(message);
+        }
+        if (repo.isDownloading(message.id)) {
+          picture = placeholder();
+        } else if (repo.downloadGone(message.id)) {
+          // Deleted from the server before it reached this phone.
+          picture = _unavailable(placeholder);
+        } else {
+          // Not fetched yet (auto-download off) or the last try failed
+          // (bad connection): tap to download.
+          picture = GestureDetector(
+            onTap: () => repo.downloadMedia(message),
+            child: placeholder(icon: Icons.download_for_offline_rounded),
+          );
+        }
       }
     } else if (remote != null && remote.isNotEmpty) {
       picture = CachedNetworkImage(
@@ -945,6 +1055,20 @@ class MessageBubble extends StatelessWidget {
     child: child,
   );
 
+  Widget _unavailable(Widget Function({IconData? icon}) placeholder) => Stack(
+    alignment: Alignment.center,
+    children: [
+      placeholder(icon: Icons.broken_image_outlined),
+      Positioned(
+        bottom: 34,
+        child: Text(
+          'Photo not available'.tr,
+          style: TextStyle(color: AppColors.offline, fontSize: 12),
+        ),
+      ),
+    ],
+  );
+
   void _openImage() {
     final local = ChatRepository.instance.localFilePath(message);
     // Encrypted pictures can only be shown once decrypted onto the phone.
@@ -1041,6 +1165,7 @@ class StoryQuote extends StatelessWidget {
     final text = (story['t'] ?? '').toString();
     final bg = story['bg'] is int ? Color(story['bg'] as int) : null;
     final like = story['like'] == true;
+    final reaction = story['r'] is String ? story['r'] as String : null;
     final fg = isSent
         ? Colors.white.withValues(alpha: 0.92)
         : AppColors.textSecondary;
@@ -1048,13 +1173,13 @@ class StoryQuote extends StatelessWidget {
 
     Widget thumb;
     if (cover.isNotEmpty) {
-      thumb = CachedNetworkImage(
+      thumb = SecureNetworkImage(
         imageUrl: cover,
+        story: true,
         cacheManager: AmigosImageCacheManager.instance,
-        memCacheWidth: 150,
         fit: BoxFit.cover,
         // The story has been deleted since.
-        errorWidget: (_, _, _) => _placeholder(isVideo, fg),
+        errorWidget: (_) => _placeholder(isVideo, fg),
       );
     } else if (text.isNotEmpty) {
       thumb = Container(
@@ -1130,6 +1255,8 @@ class StoryQuote extends StatelessWidget {
                         child: Text(
                           like
                               ? 'Liked'.tr
+                              : reaction != null
+                              ? 'Reacted'.tr
                               : (isVideo ? 'Video'.tr : 'Story'.tr),
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(fontSize: 12.5, color: fg),

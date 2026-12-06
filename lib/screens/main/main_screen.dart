@@ -1,4 +1,3 @@
-import '../../services/home_widgets.dart';
 import '../../services/accounts_service.dart';
 import '../../services/two_pane.dart';
 import '../../widgets/common/network_banner.dart';
@@ -9,6 +8,7 @@ import '../../services/call_links.dart';
 import '../../services/deep_links.dart';
 import '../../widgets/chat/mini_voice_player.dart';
 import '../../services/live_location_service.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import '../../providers/auth_provider.dart' as ap;
 import '../../services/session_service.dart';
@@ -16,15 +16,18 @@ import '../../widgets/common/restore_progress.dart';
 import 'package:amigos/l10n/l10n.dart';
 import '../../services/call_log.dart';
 import 'fragments/calls_fragment.dart';
+import '../../services/photo_migration.dart';
 import '../../services/relationships.dart';
 import '../../services/app_settings.dart';
 import 'dart:async';
+import 'dart:io';
 
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../config/app_colors.dart';
+import '../../config/system_bars.dart';
 import '../../config/app_routes.dart';
 import '../../models/call_model.dart';
 import '../../models/chat_model.dart';
@@ -33,6 +36,7 @@ import '../../models/user_model.dart';
 import '../../services/backup_service.dart';
 import '../../services/call_service.dart';
 import '../../services/chat_repository.dart';
+import '../shared/share_target_screen.dart';
 import '../../services/firestore_service.dart';
 import '../../services/local_db.dart';
 import '../../services/notification_service.dart';
@@ -107,8 +111,14 @@ class _MainScreenState extends State<MainScreen>
   StreamSubscription? _incomingCallSub;
   StreamSubscription<List<ChatModel>>? _chatsSub;
   StreamSubscription<List<GroupModel>>? _groupsSub;
-  StreamSubscription<List<String>>? _friendsSub;
   StreamSubscription<dynamic>? _sessionSub;
+
+  /// Unread notifications, for the bell's badge. Listened to once here: the
+  /// bell leaves the bar while chats are selected and comes back after, and
+  /// a stream can't be listened to a second time ("Stream has already been
+  /// listened to", which also broke the selection bar's icons).
+  final ValueNotifier<int> _unreadNotifications = ValueNotifier(0);
+  StreamSubscription<int>? _notificationSub;
 
   /// Re-announces "online" while the app is open; when it stops (app
   /// closed or killed) other people see this account go offline.
@@ -140,25 +150,27 @@ class _MainScreenState extends State<MainScreen>
   @override
   void initState() {
     super.initState();
+    _notificationSub = _firestoreService
+        .streamUnreadNotificationCount(_uid)
+        .listen((n) => _unreadNotifications.value = n, onError: (_) {});
     WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(ShareIntake.check());
+    });
     _pages.addListener(() {
       // While swiping, the hump follows the finger.
       if (!_jumping && _pages.hasClients) {
         _navPosition.value = _pages.page ?? _currentIndex.toDouble();
       }
     });
-    Relationships.myUid = _uid;
     // Friend list in memory → privacy filtering of profiles (photo "only
-    // friends"). Profiles cached before it arrived are re-read.
-    _friendsSub = _firestoreService.streamFriendIds(_uid).listen((ids) {
-      final next = ids.toSet();
-      if (next.length != Relationships.friends.length ||
-          !next.containsAll(Relationships.friends)) {
-        Relationships.friends = next;
-        UserCache.instance.clear();
-        if (mounted) setState(() {});
-      }
-    }, onError: (_) {});
+    // friends"); usually already started at sign-in.
+    Relationships.start(_uid);
+    // The home-screen widgets are gone: drop the lists and friends'
+    // pictures they kept in the app's folder.
+    unawaited(_removeOldWidgetFiles());
+    // Photos set in 1.4.0 were unencrypted: move them over once.
+    unawaited(PhotoMigration.run(_uid));
     AppSettings.instance.bindUser(_uid).then((_) {
       AppSettings.instance.syncFromProfile();
       _setOnline(true);
@@ -194,26 +206,16 @@ class _MainScreenState extends State<MainScreen>
         .streamUserGroups(uid)
         .asBroadcastStream(onCancel: (sub) => sub.cancel());
 
-    var chatsWithUnread = 0;
-    var groupsWithUnread = 0;
-    void toWidget() => HomeWidgets.update(
-      unread: _totalUnread.value,
-      chats: chatsWithUnread + groupsWithUnread,
-    );
     _chatsSub = chats.listen((list) {
       _chatUnread.value = list.fold(0, (sum, c) => sum + c.getUnreadCount(uid));
-      chatsWithUnread = list.where((c) => c.getUnreadCount(uid) > 0).length;
       _totalUnread.value = _chatUnread.value + _groupUnread.value;
-      toWidget();
     }, onError: (_) {});
     _groupsSub = groups.listen((list) {
       _groupUnread.value = list.fold(
         0,
         (sum, g) => sum + g.getUnreadCount(uid),
       );
-      groupsWithUnread = list.where((g) => g.getUnreadCount(uid) > 0).length;
       _totalUnread.value = _chatUnread.value + _groupUnread.value;
-      toWidget();
     }, onError: (_) {});
 
     var emptyDevice = false;
@@ -336,11 +338,19 @@ class _MainScreenState extends State<MainScreen>
     final uid = _uid;
     if (uid.isEmpty) return;
     if (state == AppLifecycleState.resumed) {
+      ChatRepository.instance.retryFailedDownloads();
+      // Something shared from another app ("Share → Amigos")?
+      unawaited(ShareIntake.check());
       // Signed in on another phone while this one was in the background?
       unawaited(SessionService.checkNow());
       _firestoreService.setOnlineStatus(uid, true);
       _startHeartbeat();
-      unawaited(ChatRepository.instance.reconcilePending().catchError((_) {}));
+      unawaited(
+        ChatRepository.instance
+            .reconcilePending()
+            .then((_) => ChatRepository.instance.resendFailed())
+            .catchError((_) {}),
+      );
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
       _heartbeat?.cancel();
@@ -349,6 +359,14 @@ class _MainScreenState extends State<MainScreen>
   }
 
   // ── Calls ──────────────────────────────────────────────────────────────────
+
+  static Future<void> _removeOldWidgetFiles() async {
+    try {
+      final base = await getApplicationSupportDirectory();
+      final dir = Directory('${base.path}/widgets');
+      if (await dir.exists()) await dir.delete(recursive: true);
+    } catch (_) {}
+  }
 
   void _listenForIncomingCalls() {
     if (_uid.isEmpty) return;
@@ -438,7 +456,6 @@ class _MainScreenState extends State<MainScreen>
     _incomingCallSub?.cancel();
     _chatsSub?.cancel();
     _groupsSub?.cancel();
-    _friendsSub?.cancel();
     _sessionSub?.cancel();
     _heartbeat?.cancel();
     _chatUnread.dispose();
@@ -448,6 +465,8 @@ class _MainScreenState extends State<MainScreen>
     _navGlide.dispose();
     _navPosition.dispose();
     _pages.dispose();
+    _notificationSub?.cancel();
+    _unreadNotifications.dispose();
     super.dispose();
   }
 
@@ -555,6 +574,12 @@ class _MainScreenState extends State<MainScreen>
           onTap: () => go(AppRoutes.groupCreate),
         ),
         (
+          icon: Icons.note_alt_outlined,
+          label: 'Message yourself'.tr,
+          onTap: () =>
+              Navigator.pushNamed(context, AppRoutes.chat, arguments: _uid),
+        ),
+        (
           icon: Icons.manage_search_rounded,
           label: 'Search messages'.tr,
           onTap: () => go(AppRoutes.globalSearch),
@@ -629,12 +654,34 @@ class _MainScreenState extends State<MainScreen>
   PreferredSizeWidget _buildAppBar() {
     if (_currentIndex == _chatsTab && _isChatSelecting) {
       return AppBar(
+        // White on the brand colour (the theme's bar text is dark), like the
+        // message selection bar in a chat.
         backgroundColor: AppColors.primaryDark,
+        foregroundColor: Colors.white,
+        iconTheme: const IconThemeData(color: Colors.white),
+        actionsIconTheme: const IconThemeData(color: Colors.white),
+        titleTextStyle: const TextStyle(
+          color: Colors.white,
+          fontSize: 20,
+          fontWeight: FontWeight.w700,
+        ),
+        // White status-bar icons; the gesture bar stays over the light tabs.
+        systemOverlayStyle: SystemBars.light.copyWith(
+          systemNavigationBarIconBrightness: AppColors.dark
+              ? Brightness.light
+              : Brightness.dark,
+        ),
         leading: IconButton(
           icon: const Icon(Icons.close_rounded),
           onPressed: _clearChatSelection,
         ),
-        title: Text('${_selectedChatIds.length} selected'),
+        // Just the count: five action buttons leave no room for "selected"
+        // on a phone (it showed as "1 …").
+        title: Semantics(
+          label: '${_selectedChatIds.length} ${'selected'.tr}',
+          excludeSemantics: true,
+          child: Text('${_selectedChatIds.length}'),
+        ),
         actions: [
           IconButton(
             icon: const Icon(Icons.push_pin_outlined),
@@ -664,14 +711,13 @@ class _MainScreenState extends State<MainScreen>
               Set.of(_selectedChatIds),
             ),
           ),
-          if (!(_chatFragmentKey.currentState?.selectionHasGroup ?? false))
-            IconButton(
-              icon: const Icon(Icons.delete_outline_rounded),
-              tooltip: 'Delete selected'.tr,
-              onPressed: () => _chatFragmentKey.currentState?.deleteSelected(
-                Set.of(_selectedChatIds),
-              ),
+          IconButton(
+            icon: const Icon(Icons.delete_outline_rounded),
+            tooltip: 'Delete selected'.tr,
+            onPressed: () => _chatFragmentKey.currentState?.deleteSelected(
+              Set.of(_selectedChatIds),
             ),
+          ),
         ],
       );
     }
@@ -703,11 +749,11 @@ class _MainScreenState extends State<MainScreen>
         ),
       ),
       actions: [
-        StreamBuilder<int>(
-          stream: _notificationCount,
-          builder: (context, snap) {
+        ValueListenableBuilder<int>(
+          valueListenable: _unreadNotifications,
+          builder: (context, count, _) {
             return _Badged(
-              count: snap.data ?? 0,
+              count: count,
               child: IconButton(
                 icon: const Icon(Icons.notifications_none_rounded),
                 tooltip: 'Notifications'.tr,
@@ -749,9 +795,6 @@ class _MainScreenState extends State<MainScreen>
       ],
     );
   }
-
-  late final Stream<int> _notificationCount = _firestoreService
-      .streamUnreadNotificationCount(_uid);
 
   @override
   Widget build(BuildContext context) {
@@ -871,34 +914,37 @@ class _Badged extends StatelessWidget {
         Positioned(
           right: 6,
           top: 8,
-          child: PopSwitcher(
-            child: count > 0
-                ? Container(
-                    key: ValueKey(count),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 5,
-                      vertical: 1.5,
-                    ),
-                    constraints: const BoxConstraints(minWidth: 17),
-                    decoration: BoxDecoration(
-                      color: AppColors.accent,
-                      borderRadius: BorderRadius.circular(9),
-                      border: Border.all(
-                        color: AppColors.background,
-                        width: 1.5,
+          // The badge covers most of the icon; taps must reach the button.
+          child: IgnorePointer(
+            child: PopSwitcher(
+              child: count > 0
+                  ? Container(
+                      key: ValueKey(count),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5,
+                        vertical: 1.5,
                       ),
-                    ),
-                    child: Text(
-                      count > 99 ? '99+' : '$count',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 10,
-                        fontWeight: FontWeight.w800,
+                      constraints: const BoxConstraints(minWidth: 17),
+                      decoration: BoxDecoration(
+                        color: AppColors.accent,
+                        borderRadius: BorderRadius.circular(9),
+                        border: Border.all(
+                          color: AppColors.background,
+                          width: 1.5,
+                        ),
                       ),
-                    ),
-                  )
-                : const SizedBox.shrink(key: ValueKey('none')),
+                      child: Text(
+                        count > 99 ? '99+' : '$count',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    )
+                  : const SizedBox.shrink(key: ValueKey('none')),
+            ),
           ),
         ),
       ],

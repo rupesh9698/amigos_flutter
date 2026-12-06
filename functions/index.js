@@ -105,7 +105,23 @@ exports.onFriendRequestSent = functions.firestore
   .document("friendRequests/{requestId}")
   .onCreate(async (snap) => {
     const data = snap.data();
-    const senderName = await userName(data.senderId);
+    const senderDoc = await db.collection("users").doc(data.senderId).get();
+    const sender = senderDoc.data() || {};
+    const senderName = sender.name || "Someone";
+
+    // Copy who is asking onto the request (older apps don't), so the
+    // receiver's list shows it without a separate profile read.
+    if (!data.senderName && sender.name) {
+      // Encrypted photos only ("enc1:…").
+      const photo = sender.photoVisibility === "friends" ? "" :
+        (String(sender.photo || "").startsWith("enc1:") ? sender.photo : "");
+      await snap.ref.update({
+        senderName: sender.name,
+        senderUsername: sender.username || "",
+        ...(photo ? {senderPhoto: photo} : {}),
+      }).catch((e) => console.error("sender copy failed", e));
+    }
+
     await sendNotificationToUser(
       data.receiverId,
       "Friend Request",
@@ -195,20 +211,28 @@ exports.onNewGroupMessage = functions.firestore
     if (!groupDoc.exists) return;
     const groupData = groupDoc.data();
     const groupName = groupData.name || "Group";
+    // Only people in the group now: someone who left or was removed gets
+    // nothing, even if the sender's phone still listed them.
+    const members = groupData.members || [];
+    if (!members.includes(senderId)) return;
     const recipients = (
       Array.isArray(message.pendingFor) && message.pendingFor.length > 0 ?
         message.pendingFor :
-        groupData.members || []
-    ).filter((uid) => uid !== senderId);
+        members
+    ).filter((uid) => uid !== senderId && members.includes(uid));
 
     const senderName = await userName(senderId);
     const body = describeMessage();
 
+    const mentions = Array.isArray(message.mentions) ? message.mentions : [];
     await Promise.all(
-      recipients.map((uid) =>
-        sendNotificationToUser(
+      recipients.map((uid) => {
+        const mentioned = mentions.includes("*") || mentions.includes(uid);
+        return sendNotificationToUser(
           uid,
-          `${senderName} in ${groupName}`,
+          mentioned ?
+            `${senderName} mentioned you in ${groupName}` :
+            `${senderName} in ${groupName}`,
           body,
           {
             type: "groupMessage",
@@ -217,17 +241,17 @@ exports.onNewGroupMessage = functions.firestore
             senderName: senderName,
             groupName: groupName,
             messageId: context.params.messageId,
+            // Lets the app show it even when this group is muted.
+            mentioned: mentioned ? "true" : undefined,
           },
           {
             threadId: groupId,
             category: "chat_message",
             convId: groupId,
-            mentioned:
-              (message.mentions || []).includes("*") ||
-              (message.mentions || []).includes(uid),
+            mentioned: mentioned,
           },
-        ),
-      ),
+        );
+      }),
     );
   });
 
@@ -324,7 +348,11 @@ exports.onStoryCreated = functions.firestore
 // story" message into the chat (no push, see onNewMessage).
 
 // ─── Generate LiveKit Token ───────────────────────────────────────────────────
-exports.getLiveKitToken = functions.https.onCall(async (data, context) => {
+// Also in Mumbai, next to the LiveKit server: a call no longer waits on a
+// round trip to the USA. us-central1 stays for app 1.4.0, which calls it.
+exports.getLiveKitToken = functions
+  .region("us-central1", "asia-south1")
+  .https.onCall(async (data, context) => {
   if (!context.auth) {
     throw new functions.https.HttpsError(
       "unauthenticated",
@@ -349,6 +377,22 @@ exports.getLiveKitToken = functions.https.onCall(async (data, context) => {
     );
   }
 
+  // A group's voice room ("room_<groupId>"): any member may join.
+  if (roomName.startsWith("room_")) {
+    const groupId = roomName.slice(5);
+    const group = groupId && !groupId.includes("/") ?
+      await db.collection("groups").doc(groupId).get() :
+      null;
+    const members = group && group.exists ? group.get("members") : null;
+    if (!Array.isArray(members) || !members.includes(uid)) {
+      throw new functions.https.HttpsError(
+        "permission-denied",
+        "You are not in this group",
+      );
+    }
+    return roomToken(uid, participantName, roomName);
+  }
+
   // Only people who are actually part of the call may join its room.
   const callSnap = await db
     .collection("calls")
@@ -370,6 +414,11 @@ exports.getLiveKitToken = functions.https.onCall(async (data, context) => {
     );
   }
 
+  return roomToken(uid, participantName, roomName);
+});
+
+/** A LiveKit token for [uid] to join [roomName]. */
+function roomToken(uid, participantName, roomName) {
   try {
     const at = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
       identity: uid,
@@ -393,7 +442,7 @@ exports.getLiveKitToken = functions.https.onCall(async (data, context) => {
       "Failed to generate token",
     );
   }
-});
+}
 
 // ─── Incoming Call Notification ──────────────────────────────────────────────
 exports.onIncomingCall = functions.firestore
@@ -613,6 +662,8 @@ exports.groupInvite = functions.https.onCall(async (data, context) => {
     groupId: doc.id,
     name: g.name || "",
     image: g.image || "",
+    // Encrypted group photo (newer app versions read this first).
+    photo: g.photo || "",
     description: g.description || "",
     memberCount: members.length,
     approveMembers: g.approveMembers === true,
@@ -628,6 +679,14 @@ exports.groupInvite = functions.https.onCall(async (data, context) => {
   }
   await doc.ref.update({
     members: admin.firestore.FieldValue.arrayUnion(uid),
+    pastMembers: admin.firestore.FieldValue.arrayRemove(uid),
+    // "Asha joined using this group's invite link" in the chat.
+    events: admin.firestore.FieldValue.arrayUnion({
+      t: "joined",
+      u: uid,
+      by: "",
+      at: Date.now(),
+    }),
     [`unreadCount.${uid}`]: 0,
   });
   return { ...info, isMember: true };
@@ -666,7 +725,18 @@ exports.sendScheduledMessages = functions.pubsub
           lastMessageSenderId: s.senderId,
           lastMessageClientTs: s.relay.clientTs || Date.now(),
         };
-        const recipients = s.recipients || [];
+        let recipients = s.recipients || [];
+        if (s.isGroup) {
+          // Left / removed since it was scheduled: it is not sent, and
+          // nobody outside the group is counted.
+          const g = await db.collection("groups").doc(s.convId).get();
+          const members = (g.exists && g.get("members")) || [];
+          if (!members.includes(s.senderId)) {
+            await doc.ref.delete();
+            continue;
+          }
+          recipients = recipients.filter((r) => members.includes(r));
+        }
         if (s.isGroup) {
           const update = { ...summary };
           for (const r of recipients) {
@@ -793,6 +863,15 @@ exports.cleanupRelay = functions
     return null;
   });
 
+// Encrypted media references look like "enc1:<key>:<download URL>"; this
+// gives the download URL (or the plain URL unchanged).
+function plainUrl(ref) {
+  if (typeof ref !== "string" || !ref) return "";
+  if (!ref.startsWith("enc1:")) return ref;
+  const i = ref.indexOf(":", 5);
+  return i < 0 ? "" : ref.slice(i + 1);
+}
+
 // ─── Auto-delete expired stories ─────────────────────────────────────────────
 exports.deleteExpiredStories = functions
   .runWith({ timeoutSeconds: 300, memory: "256MB" })
@@ -803,6 +882,7 @@ exports.deleteExpiredStories = functions
     const bucket = admin.storage().bucket();
 
     const deleteFile = async (url) => {
+      url = plainUrl(url);
       if (!url) return;
       try {
         const path = decodeURIComponent(url.split("/o/")[1].split("?")[0]);
@@ -826,6 +906,11 @@ exports.deleteExpiredStories = functions
       const data = doc.data();
       await deleteFile(data.imageUrl);
       await deleteFile(data.thumbnailUrl);
+      // Encrypted stories (newer app versions).
+      await deleteFile(data.media);
+      // A story's music clip.
+      await deleteFile(data.music);
+      await deleteFile(data.thumb);
       for (const sub of ["likes", "views"]) {
         const rows = await doc.ref.collection(sub).get();
         await Promise.all(rows.docs.map((d) => d.ref.delete()));
@@ -859,11 +944,15 @@ exports.deleteExpiredStories = functions
           const stories = await db
             .collection("stories")
             .where("userId", "==", uid)
-            .select("imageUrl", "thumbnailUrl")
+            .select("imageUrl", "thumbnailUrl", "media", "thumb", "music")
             .get();
           const used = new Set();
           for (const d of stories.docs) {
-            for (const url of [d.get("imageUrl"), d.get("thumbnailUrl")]) {
+            for (const raw of [
+              d.get("imageUrl"), d.get("thumbnailUrl"), d.get("media"), d.get("thumb"),
+              d.get("music"),
+            ]) {
+              const url = plainUrl(raw);
               if (!url || !url.includes("/o/")) continue;
               used.add(decodeURIComponent(url.split("/o/")[1].split("?")[0]));
             }
@@ -1360,8 +1449,9 @@ exports.accountSwitch = functions.https.onCall(async (data, context) => {
 // ── Delete account ──────────────────────────────────────────────────────────
 // Settings → Delete account. Removes everything the server holds about the
 // caller: profile, username, friends and requests, stories (and their
-// files), highlights, notifications, group memberships, chat relays still
-// waiting, saved-phone keys, PIN, and finally the sign-in itself. Messages
+// files), my likes / views on others' stories, highlights, notifications,
+// group memberships and join requests, live location shares, chat relays
+// still waiting, saved-phone keys, PIN, and finally the sign-in itself. Messages
 // already delivered live only on people's phones and are not reachable.
 // The two-step PIN is checked here when it is on.
 exports.deleteAccount = functions
@@ -1380,6 +1470,14 @@ exports.deleteAccount = functions
     }
     const bucket = admin.storage().bucket();
     const del = (ref) => ref.delete().catch(() => {});
+
+    // Deletes those of [refs] that exist (one read per 100, no blind writes).
+    const deleteExisting = async (refs) => {
+      for (let i = 0; i < refs.length; i += 100) {
+        const snaps = await db.getAll(...refs.slice(i, i + 100));
+        await Promise.all(snaps.filter((d) => d.exists).map((d) => del(d.ref)));
+      }
+    };
 
     // Friends (both directions) and friend requests.
     const friends = await db.collection("friends").doc(uid).collection("list").get();
@@ -1400,16 +1498,38 @@ exports.deleteAccount = functions
       await del(s.ref);
     }
     await bucket.deleteFiles({ prefix: `story_images/${uid}/` }).catch(() => {});
+
+    // My likes and views on other people's stories (kept stories stay past
+    // 24 hours, and so would these). Their ids are my uid.
+    const allStories = await db.collection("stories").select().get();
+    await deleteExisting(allStories.docs.flatMap((d) => [
+      d.ref.collection("likes").doc(uid),
+      d.ref.collection("views").doc(uid),
+    ]));
     await deleteQuery(db.collection("highlights").doc(uid).collection("list"));
     await deleteQuery(db.collection("notifications").doc(uid).collection("list"));
 
-    // Groups: leave every group (a group left empty is removed).
+    // Requests to join groups I am not in yet.
+    const allGroups = await db.collection("groups").select().get();
+    await deleteExisting(
+      allGroups.docs.map((d) => d.ref.collection("requests").doc(uid)),
+    );
+
+    // Groups: leave every group (a group left empty is removed, with its
+    // photo). My live location share in each goes too.
     const groups = await db.collection("groups")
       .where("members", "array-contains", uid).get();
     for (const g of groups.docs) {
+      await del(db.collection("liveLocations").doc(g.id)
+        .collection("shares").doc(uid));
       const members = (g.get("members") || []).filter((m) => m !== uid);
       if (members.length === 0) {
         await deleteQuery(db.collection("groupMessages").doc(g.id).collection("msgs"));
+        await deleteQuery(g.ref.collection("requests"));
+        await deleteQuery(db.collection("liveLocations").doc(g.id).collection("shares"));
+        for (const ext of ["enc", "jpg"]) {
+          await bucket.file(`group_pictures/${g.id}.${ext}`).delete().catch(() => {});
+        }
         await del(g.ref);
         continue;
       }
@@ -1425,13 +1545,20 @@ exports.deleteAccount = functions
       .where("participants", "array-contains", uid).get();
     for (const c of chats.docs) {
       await deleteQuery(db.collection("messages").doc(c.id).collection("msgs"));
+      await del(db.collection("liveLocations").doc(c.id)
+        .collection("shares").doc(uid));
       await del(c.ref);
     }
     await deleteQuery(db.collection("scheduledMessages").where("senderId", "==", uid));
 
     // Username, profile photo, small per-user documents.
     await deleteQuery(db.collection("usernames").where("uid", "==", uid));
+    // Every photo they ever saved: profile_pictures/<uid>/<time>.enc (plus
+    // the single files older versions wrote).
+    await bucket.deleteFiles({prefix: `profile_pictures/${uid}/`})
+      .catch(() => {});
     await bucket.file(`profile_pictures/${uid}.jpg`).delete().catch(() => {});
+    await bucket.file(`profile_pictures/${uid}.enc`).delete().catch(() => {});
     for (const col of ["nearby", "security", "accountKeys"]) {
       await del(db.collection(col).doc(uid));
     }
@@ -1439,9 +1566,20 @@ exports.deleteAccount = functions
 
     // The recovery email's holder account goes too.
     await admin.auth().deleteUser(recoveryUid(uid)).catch(() => {});
-    await admin.auth().deleteUser(uid).catch((e) => {
-      console.error("deleteAccount: auth user not removed", e.message);
-    });
+    // The sign-in last. If it cannot be removed the app must hear so (and
+    // can try again: everything above is safe to repeat), not be told the
+    // account is gone while it can still be signed into.
+    try {
+      await admin.auth().deleteUser(uid);
+    } catch (e) {
+      if (e.code !== "auth/user-not-found") {
+        console.error("deleteAccount: auth user not removed", e.message);
+        throw new functions.https.HttpsError(
+          "internal",
+          "The sign-in could not be removed",
+        );
+      }
+    }
     console.log(`deleteAccount: removed ${uid}`);
     return { ok: true };
   });

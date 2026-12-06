@@ -60,7 +60,9 @@ class _FriendsListScreenState extends State<FriendsListScreen> {
                   itemBuilder: (_, _) => const SkeletonListTile(),
                 );
               }
-              final all = snap.data!
+              // A copy: the stream may hand over a fixed (const) list, and
+              // sorting that throws, which shows as a blank grey page.
+              final all = [...snap.data!]
                 ..sort(
                   (a, b) =>
                       a.name.toLowerCase().compareTo(b.name.toLowerCase()),

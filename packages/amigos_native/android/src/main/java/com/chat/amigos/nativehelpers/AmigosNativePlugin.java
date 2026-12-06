@@ -98,6 +98,17 @@ public class AmigosNativePlugin implements FlutterPlugin, MethodChannel.MethodCa
         case "contentUri":
           result.success(contentUri(call.argument("path")));
           break;
+        case "editVideo":
+          // Answers asynchronously, when the export finishes.
+          VideoEditor.edit(context, call, result);
+          break;
+        case "videoFrames":
+          // Answers from a background thread when the frames are ready.
+          VideoEditor.frames(call, result);
+          break;
+        case "takeShare":
+          result.success(ShareActivity.take(context));
+          break;
         default:
           result.notImplemented();
       }

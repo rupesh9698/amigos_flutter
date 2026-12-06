@@ -22,6 +22,31 @@ class AppLock {
     }
   }
 
+  /// Locked chats open with the phone's fingerprint, face or PIN. Without
+  /// any screen lock on the phone that prompt cannot appear, so say why
+  /// instead of doing nothing. True if a screen lock is there.
+  static Future<bool> requireScreenLock(BuildContext context) async {
+    if (await isAvailable()) return true;
+    if (!context.mounted) return false;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.lock_outline_rounded),
+        title: Text('Screen lock needed'.tr),
+        content: Text(
+          'Locked chats open with your fingerprint, face or phone PIN, but '
+                  'this phone has no screen lock. Set one up in your phone settings '
+                  'under Security, then try again.'
+              .tr,
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: Text('OK'.tr)),
+        ],
+      ),
+    );
+    return false;
+  }
+
   /// Asks the user to prove it is them. Falls back to the phone's PIN /
   /// pattern when biometrics are not set up.
   static Future<bool> authenticate(String reason) async {

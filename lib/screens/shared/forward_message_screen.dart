@@ -1,8 +1,8 @@
+import '../../widgets/common/animations.dart';
 import '../../widgets/common/list_card.dart';
 import 'package:amigos/l10n/l10n.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import '../../config/app_colors.dart';
 import '../../models/group_model.dart';
 import '../../models/message_model.dart';
@@ -38,7 +38,7 @@ class _ForwardMessageScreenState extends State<ForwardMessageScreen> {
   }
 
   Future<void> _loadData() async {
-    final friends = await _firestoreService.streamFriends(_currentUid).first;
+    final friends = await _firestoreService.getFriends(_currentUid);
     final groups = await _firestoreService.streamUserGroups(_currentUid).first;
     if (mounted) {
       setState(() {
@@ -282,23 +282,11 @@ class _ForwardTile extends StatelessWidget {
       child: ListTile(
         contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
         onTap: onTap,
-        leading: CircleAvatar(
+        leading: AppAvatar(
+          imageUrl: imageUrl,
+          name: name,
           radius: 24,
-          backgroundColor: AppColors.primary.withValues(alpha: 0.15),
-          backgroundImage: imageUrl.isNotEmpty
-              ? CachedNetworkImageProvider(imageUrl)
-              : null,
-          child: imageUrl.isEmpty
-              ? (isGroup
-                    ? Icon(Icons.group, color: AppColors.primary)
-                    : Text(
-                        name.isNotEmpty ? name[0].toUpperCase() : '?',
-                        style: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.primary,
-                        ),
-                      ))
-              : null,
+          fallbackIcon: isGroup ? Icons.group : null,
         ),
         title: Text(
           name,

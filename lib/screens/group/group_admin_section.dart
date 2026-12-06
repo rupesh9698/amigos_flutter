@@ -1,7 +1,9 @@
+import '../../services/live_query.dart';
 import 'dart:math';
 
 import 'package:amigos/l10n/l10n.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
 import '../../config/app_colors.dart';
@@ -84,6 +86,15 @@ class GroupAdminSection extends StatelessWidget {
     if (accept) {
       batch.update(_doc, {
         'members': FieldValue.arrayUnion([uid]),
+        'pastMembers': FieldValue.arrayRemove([uid]),
+        'events': FieldValue.arrayUnion([
+          GroupEvent(
+            type: 'added',
+            uid: uid,
+            by: FirebaseAuth.instance.currentUser?.uid ?? '',
+            at: DateTime.now().millisecondsSinceEpoch,
+          ).toMap(),
+        ]),
         'unreadCount.$uid': 0,
       });
     }
@@ -144,7 +155,7 @@ class GroupAdminSection extends StatelessWidget {
               onTap: () => _showLink(context),
             ),
             StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-              stream: _doc.collection('requests').snapshots(),
+              stream: _doc.collection('requests').live(),
               builder: (context, snap) {
                 final requests = snap.data?.docs ?? const [];
                 if (requests.isEmpty) return const SizedBox.shrink();

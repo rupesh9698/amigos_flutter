@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
 import '../../config/app_colors.dart';
+import '../../services/secure_media.dart';
 
 class VideoPlayerScreen extends StatefulWidget {
   final String videoUrl;
@@ -17,8 +18,11 @@ class VideoPlayerScreen extends StatefulWidget {
 }
 
 class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
-  late VideoPlayerController _controller;
+  VideoPlayerController _controller = VideoPlayerController.networkUrl(
+    Uri.parse('about:blank'),
+  );
   bool _isInitialized = false;
+  bool _failed = false;
   bool _showControls = true;
   bool _isBuffering = false;
 
@@ -35,11 +39,27 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
   Future<void> _initializePlayer() async {
     final local = widget.localPath;
-    _controller = local != null && File(local).existsSync()
-        ? VideoPlayerController.file(File(local))
-        : VideoPlayerController.networkUrl(Uri.parse(widget.videoUrl));
-
-    await _controller.initialize();
+    final blank = _controller;
+    try {
+      if (local != null && File(local).existsSync()) {
+        _controller = VideoPlayerController.file(File(local));
+      } else if (SecureMedia.isEncrypted(widget.videoUrl)) {
+        // An encrypted story video: opened into a private file first.
+        final file = await SecureMedia.file(widget.videoUrl);
+        if (!mounted) return;
+        _controller = VideoPlayerController.file(file);
+      } else {
+        _controller = VideoPlayerController.networkUrl(
+          Uri.parse(widget.videoUrl),
+        );
+      }
+      if (!identical(blank, _controller)) await blank.dispose();
+      await _controller.initialize().timeout(const Duration(seconds: 20));
+    } catch (e) {
+      debugPrint('video cannot play: $e');
+      if (mounted) setState(() => _failed = true);
+      return;
+    }
     _controller.addListener(_onPlayerChanged);
     _controller.play();
 
@@ -104,6 +124,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                   ? AspectRatio(
                       aspectRatio: _controller.value.aspectRatio,
                       child: VideoPlayer(_controller),
+                    )
+                  : _failed
+                  ? const Icon(
+                      Icons.videocam_off_outlined,
+                      color: Colors.white54,
+                      size: 52,
                     )
                   : const CircularProgressIndicator(color: Colors.white),
             ),

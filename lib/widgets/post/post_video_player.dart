@@ -1,6 +1,6 @@
+import '../../services/secure_media.dart';
 import 'package:amigos/l10n/l10n.dart';
 import 'package:flutter/material.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:video_player/video_player.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 
@@ -39,7 +39,15 @@ class _PostVideoPlayerState extends State<PostVideoPlayer> {
   Future<void> _initPlayer() async {
     if (_controller != null) return; // already initialized
 
-    _controller = VideoPlayerController.networkUrl(Uri.parse(widget.videoUrl));
+    // Story videos are always encrypted.
+    try {
+      final file = await SecureMedia.file(widget.videoUrl);
+      if (!mounted) return;
+      _controller = VideoPlayerController.file(file);
+    } catch (e) {
+      debugPrint('Video decrypt error: $e');
+      return;
+    }
 
     try {
       await _controller!.initialize();
@@ -112,13 +120,14 @@ class _PostVideoPlayerState extends State<PostVideoPlayer> {
                   )
                 else if (widget.thumbnailUrl != null &&
                     widget.thumbnailUrl!.isNotEmpty)
-                  CachedNetworkImage(
+                  SecureNetworkImage(
                     imageUrl: widget.thumbnailUrl!,
+                    story: true,
                     fit: BoxFit.cover,
                     width: double.infinity,
                     height: double.infinity,
-                    placeholder: (_, _) => Container(color: Colors.black87),
-                    errorWidget: (_, _, _) => Container(color: Colors.black87),
+                    placeholder: (_) => Container(color: Colors.black87),
+                    errorWidget: (_) => Container(color: Colors.black87),
                   )
                 else
                   Container(color: Colors.black87),

@@ -1,11 +1,12 @@
+import '../../services/secure_media.dart';
 import 'package:amigos/config/cache_config.dart';
 import 'package:amigos/l10n/l10n.dart';
 import 'package:amigos/screens/call/video_player_screen.dart';
 import 'package:amigos/widgets/chat/image_preview_dialog.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 
 import '../../config/app_colors.dart';
 import '../../config/app_routes.dart';
@@ -175,9 +176,26 @@ class StoryCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // Shown on its own (opened from a chat): it counts as viewed. In lists
-    // (Stories tab, profiles) only opening it in the viewer counts, so a
-    // new story keeps its coloured ring until it is really watched.
+    // (Stories tab, profiles) it counts as a view for the owner once most of
+    // it is on screen, but keeps its coloured ring until it is opened in the
+    // viewer.
     if (!_mine && onOpen == null) StoryService.instance.markSeen(post);
+    final card = _card(context);
+    if (_mine || onOpen == null) return card;
+    final half = MediaQuery.sizeOf(context).height / 2;
+    return VisibilityDetector(
+      key: ValueKey('story-view-${post.id}'),
+      onVisibilityChanged: (info) {
+        // Mostly on screen, or filling half of it (a tall card).
+        if (info.visibleFraction >= 0.6 || info.visibleBounds.height >= half) {
+          StoryService.instance.countView(post);
+        }
+      },
+      child: card,
+    );
+  }
+
+  Widget _card(BuildContext context) {
     return Card(
       margin: const EdgeInsets.symmetric(vertical: 4),
       elevation: 0,
@@ -445,17 +463,18 @@ class StoryCard extends StatelessWidget {
                         FadeTransition(opacity: animation, child: child),
                   ),
                 ),
-            child: CachedNetworkImage(
+            child: SecureNetworkImage(
               imageUrl: post.imageUrl,
+              story: true,
               cacheManager: StoryCacheManager.instance,
               fit: BoxFit.cover,
               width: double.infinity,
               height: double.infinity,
-              placeholder: (_, _) => Container(
+              placeholder: (_) => Container(
                 color: AppColors.divider.withValues(alpha: 0.4),
                 child: const Center(child: CircularProgressIndicator()),
               ),
-              errorWidget: (_, _, _) => Container(
+              errorWidget: (_) => Container(
                 color: AppColors.divider.withValues(alpha: 0.4),
                 child: const Icon(Icons.broken_image, size: 48),
               ),
@@ -669,6 +688,42 @@ class _ReplySheetState extends State<_ReplySheet> {
     );
   }
 
+  static const List<String> _reactions = [
+    '😂',
+    '😮',
+    '😍',
+    '😢',
+    '👏',
+    '🔥',
+    '🎉',
+    '💯',
+  ];
+
+  Future<void> _react(String emoji) async {
+    if (_sending) return;
+    setState(() => _sending = true);
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final navigator = Navigator.of(context);
+    String? problem;
+    try {
+      await StoryService.instance.react(widget.post, emoji);
+    } on StoryChatUnavailable {
+      problem = "You can't message this person right now".tr;
+    } catch (_) {
+      problem = 'Could not send that'.tr;
+    }
+    if (!mounted) return;
+    navigator.pop();
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text(
+          problem ?? '${'Reaction sent to'.tr} ${widget.author.name} $emoji',
+        ),
+        backgroundColor: problem == null ? null : AppColors.error,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cover = widget.post.coverUrl;
@@ -689,16 +744,38 @@ class _ReplySheetState extends State<_ReplySheet> {
                     child: SizedBox(
                       width: 44,
                       height: 44,
-                      child: cover.isEmpty
+                      child: widget.post.isText
+                          // Text story: its colour and words, like the
+                          // chat bubble shows it.
+                          ? Container(
+                              color: Color(widget.post.bgColor),
+                              alignment: Alignment.center,
+                              padding: const EdgeInsets.all(3),
+                              child: Text(
+                                widget.post.text,
+                                textAlign: TextAlign.center,
+                                maxLines: 3,
+                                overflow: TextOverflow.ellipsis,
+                                style: storyFont(widget.post.font).copyWith(
+                                  color: Colors.white,
+                                  fontSize: 7,
+                                  height: 1.1,
+                                ),
+                              ),
+                            )
+                          : cover.isEmpty
                           ? ColoredBox(
                               color: AppColors.surfaceTint,
                               child: Icon(
-                                Icons.videocam_rounded,
+                                widget.post.isVideo
+                                    ? Icons.videocam_rounded
+                                    : Icons.image_rounded,
                                 color: AppColors.textSecondary,
                               ),
                             )
-                          : CachedNetworkImage(
+                          : SecureNetworkImage(
                               imageUrl: cover,
+                              story: true,
                               cacheManager: StoryCacheManager.instance,
                               fit: BoxFit.cover,
                             ),
@@ -727,6 +804,22 @@ class _ReplySheetState extends State<_ReplySheet> {
                       ],
                     ),
                   ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              // Quick reactions: one tap sends.
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  for (final e in _reactions)
+                    InkResponse(
+                      onTap: _sending ? null : () => _react(e),
+                      radius: 24,
+                      child: Padding(
+                        padding: const EdgeInsets.all(4),
+                        child: Text(e, style: const TextStyle(fontSize: 28)),
+                      ),
+                    ),
                 ],
               ),
               const SizedBox(height: 12),

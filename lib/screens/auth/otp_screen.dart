@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+import '../../config/system_bars.dart';
 import 'package:amigos/l10n/l10n.dart';
 import 'dart:async';
 
@@ -5,7 +7,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:pinput/pinput.dart';
 import 'package:provider/provider.dart';
-import 'package:sms_autofill/sms_autofill.dart';
 
 import '../../config/app_colors.dart';
 import '../../providers/auth_provider.dart';
@@ -19,7 +20,9 @@ class OtpScreen extends StatefulWidget {
   State<OtpScreen> createState() => _OtpScreenState();
 }
 
-class _OtpScreenState extends State<OtpScreen> with CodeAutoFill {
+class _OtpScreenState extends State<OtpScreen> {
+  static const MethodChannel _native = MethodChannel('amigos/pip');
+
   static const int _resendSeconds = 60;
 
   final TextEditingController _pinController = TextEditingController();
@@ -69,25 +72,24 @@ class _OtpScreenState extends State<OtpScreen> with CodeAutoFill {
     }
   }
 
-  // ── SMS Retriever API (Android) ────────────────────────────────────────────
-  // The mixin's listenForCode() both starts the retriever AND subscribes to
-  // its stream; calling SmsAutoFill().listenForCode() directly (as before)
-  // started the retriever but nobody was listening for the result.
-  void _startSmsListener() {
-    try {
-      cancel();
-      listenForCode(smsCodeRegexPattern: r'\d{6}');
-    } catch (e) {
-      debugPrint('SMS retriever error: $e');
-    }
-  }
+  // ── Reading the SMS (Android) ──────────────────────────────────────────────
+  // Silent SMS Retriever when the SMS carries the app hash, otherwise SMS
+  // User Consent: Android asks once to share that one message. (Firebase
+  // dropped the hash from its SMS when the Play listing got a longer name,
+  // so the retriever alone no longer worked.)
+  int _smsWait = 0;
 
-  @override
-  void codeUpdated() {
-    final received = code;
-    if (!mounted || received == null) return;
-    final digits = received.replaceAll(RegExp(r'\D'), '');
-    if (digits.length == 6) _applyAutoCode(digits);
+  Future<void> _startSmsListener() async {
+    if (!Platform.isAndroid) return;
+    final wait = ++_smsWait;
+    try {
+      final message = await _native.invokeMethod<String>('readSmsCode');
+      if (!mounted || wait != _smsWait || message == null) return;
+      final match = RegExp(r'(?<!\d)\d{6}(?!\d)').firstMatch(message);
+      if (match != null) _applyAutoCode(match.group(0)!);
+    } catch (e) {
+      debugPrint('SMS reader: $e');
+    }
   }
 
   /// Firebase's own instant verification read the SMS.
@@ -225,8 +227,10 @@ class _OtpScreenState extends State<OtpScreen> with CodeAutoFill {
     _auth?.removeListener(_onAuthChanged);
     _auth?.autoRetrievedCode.removeListener(_onFirebaseAutoCode);
     _countdownTimer?.cancel();
-    cancel();
-    unregisterListener();
+    _smsWait++;
+    if (Platform.isAndroid) {
+      _native.invokeMethod<void>('cancelSmsCode').catchError((_) {});
+    }
     _pinController.dispose();
     _focusNode.dispose();
     super.dispose();
@@ -291,7 +295,7 @@ class _OtpScreenState extends State<OtpScreen> with CodeAutoFill {
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         foregroundColor: AppColors.textPrimary,
-        systemOverlayStyle: SystemUiOverlayStyle.dark,
+        systemOverlayStyle: SystemBars.dark,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
           onPressed: _isVerifying ? null : () => Navigator.pop(context),

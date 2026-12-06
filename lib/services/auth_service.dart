@@ -1,6 +1,8 @@
 import 'session_service.dart';
 import 'username_service.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 
@@ -13,6 +15,28 @@ class AuthService {
 
   // ─── Phone Auth ───────────────────────────────────────────────────────────
 
+  static bool? _fromPlay;
+
+  /// Firebase checks the app with Play Integrity, which rejects builds Play
+  /// did not install (emulator, adb, a shared APK: error 17028 "not
+  /// authorized"). Those prove themselves with reCAPTCHA instead.
+  Future<void> _useRecaptchaOutsidePlay() async {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    if (_fromPlay != null) return;
+    try {
+      _fromPlay =
+          await const MethodChannel(
+            'amigos/pip',
+          ).invokeMethod<bool>('fromPlayStore') ??
+          true;
+    } catch (_) {
+      _fromPlay = true;
+    }
+    if (_fromPlay == false) {
+      await _auth.setSettings(forceRecaptchaFlow: true);
+    }
+  }
+
   /// Send OTP to phone number
   Future<void> verifyPhoneNumber({
     required String phoneNumber,
@@ -22,9 +46,16 @@ class AuthService {
     required Function(String) codeAutoRetrievalTimeout,
     int? resendToken,
   }) async {
+    await _useRecaptchaOutsidePlay();
     await _auth.verifyPhoneNumber(
       phoneNumber: phoneNumber,
-      timeout: const Duration(seconds: 60),
+      // 0 turns off Firebase's own SMS auto-retrieval: the OTP screen reads
+      // the SMS itself (SmsCodeReader: Retriever + User Consent). Both at
+      // once crashed the app when the SMS arrived: the User Consent
+      // broadcast carries no message text, and Firebase's receiver for the
+      // same broadcast reads that missing text (seen on Realme, Android 16).
+      // Instant verification without an SMS still works.
+      timeout: Duration.zero,
       forceResendingToken: resendToken,
       verificationCompleted: verificationCompleted,
       // verificationFailed: (FirebaseAuthException e) {
@@ -72,7 +103,7 @@ class AuthService {
           'username': '',
           if ((user.phoneNumber ?? '').isNotEmpty)
             'phoneHash': UsernameService.phoneHash(user.phoneNumber!),
-          'profilePic': '',
+          'photo': '',
           'online': true,
           'lastSeen': FieldValue.serverTimestamp(),
           'fcmToken': '',

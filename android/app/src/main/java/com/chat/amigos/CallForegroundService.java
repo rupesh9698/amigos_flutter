@@ -18,8 +18,12 @@ public class CallForegroundService extends Service {
     /** Screen sharing started: Android needs the mediaProjection type too. */
     public static final String ACTION_SCREEN_ON = "SCREEN_SHARE_ON";
     public static final String ACTION_SCREEN_OFF = "SCREEN_SHARE_OFF";
-    private static final String CHANNEL_ID = "call_foreground_channel";
-    private static final int NOTIF_ID = 88888;
+    // The same notification as the call controls posted from Flutter
+    // (PipService.showCallNotification: id 99999 on "amigos_ongoing_call"). The
+    // service takes it over instead of adding a second "Call in progress"
+    // notification; Flutter's updates (Mute, output, End) replace its content.
+    private static final String CHANNEL_ID = "amigos_ongoing_call";
+    private static final int NOTIF_ID = 99999;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -30,11 +34,19 @@ public class CallForegroundService extends Service {
         boolean screen = ACTION_SCREEN_ON.equals(action);
         if (ACTION_START.equals(action) || screen || ACTION_SCREEN_OFF.equals(action)) {
             createChannelIfNeeded();
-            Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
-                    .setContentTitle(screen ? "Sharing your screen" : "Call in progress")
-                    .setContentText("Tap to return to call")
-                    .setSmallIcon(R.mipmap.ic_launcher).setOngoing(true).setPriority(NotificationCompat.PRIORITY_HIGH)
-                    .build();
+            Notification notification = currentCallNotification();
+            if (notification == null) {
+                // Flutter has not posted the call controls yet; they replace
+                // this in a moment (same id).
+                notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                        .setContentTitle(screen ? "Sharing your screen" : "Call")
+                        .setSmallIcon(R.drawable.ic_notification)
+                        .setOngoing(true)
+                        .setSilent(true)
+                        .setPriority(NotificationCompat.PRIORITY_HIGH)
+                        .setCategory(NotificationCompat.CATEGORY_CALL)
+                        .build();
+            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 int types = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
@@ -54,11 +66,37 @@ public class CallForegroundService extends Service {
         return START_NOT_STICKY;
     }
 
+    /** The call controls notification already showing, if any. */
+    @Nullable
+    private Notification currentCallNotification() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null;
+        try {
+            for (android.service.notification.StatusBarNotification n :
+                    getSystemService(NotificationManager.class).getActiveNotifications()) {
+                if (n.getId() == NOTIF_ID && n.getTag() == null) return n.getNotification();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
     private void createChannelIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Active Call",
-                    NotificationManager.IMPORTANCE_LOW);
-            getSystemService(NotificationManager.class).createNotificationChannel(ch);
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            // Same settings Flutter uses for it: shown with the important
+            // notifications (not under "Silent"), but without a sound.
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                NotificationChannel channel = new NotificationChannel(CHANNEL_ID,
+                        "Ongoing calls", NotificationManager.IMPORTANCE_DEFAULT);
+                channel.setDescription("The call you are on: mute, sound output, end");
+                channel.setSound(null, null);
+                channel.enableVibration(false);
+                nm.createNotificationChannel(channel);
+            }
+            // Old channels: the separate "Active Call" one, and the low
+            // (silent) "Call Controls" one.
+            nm.deleteNotificationChannel("call_foreground_channel");
+            nm.deleteNotificationChannel("call_channel");
         }
     }
 

@@ -3,7 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:image_cropper/image_cropper.dart';
+import '../../screens/shared/image_crop_screen.dart';
 import '../../config/app_colors.dart';
 import '../../config/app_routes.dart';
 import '../../models/user_model.dart';
@@ -51,7 +51,7 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
   }
 
   Future<void> _loadFriends() async {
-    _firestoreService.streamFriends(_currentUid).first.then((friends) {
+    _firestoreService.getFriends(_currentUid).then((friends) {
       if (mounted) {
         setState(() {
           _friends = friends;
@@ -71,19 +71,13 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
       );
       if (picked == null) return;
 
-      final cropped = await ImageCropper().cropImage(
-        sourcePath: picked.path,
-        aspectRatio: const CropAspectRatio(ratioX: 1, ratioY: 1),
-        uiSettings: [
-          AndroidUiSettings(
-            toolbarTitle: 'Crop Group Photo'.tr,
-            toolbarColor: AppColors.primary,
-            toolbarWidgetColor: Colors.white,
-            activeControlsWidgetColor: AppColors.primary,
-            cropStyle: CropStyle.circle,
-            lockAspectRatio: true,
-          ),
-        ],
+      if (!mounted) return;
+      final cropped = await cropImage(
+        context,
+        path: picked.path,
+        aspect: 1,
+        circle: true,
+        title: 'Crop Group Photo'.tr,
       );
 
       if (cropped != null) {
@@ -206,6 +200,9 @@ class _GroupCreateScreenState extends State<GroupCreateScreen> {
 
   /// Opens the search-first picker (handy with hundreds of friends).
   Future<void> _pickMembers() async {
+    // Otherwise the name field gets the focus (and the keyboard) back when
+    // the picker closes.
+    FocusManager.instance.primaryFocus?.unfocus();
     final picked = await Navigator.push<Set<String>>(
       context,
       MaterialPageRoute(

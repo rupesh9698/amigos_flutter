@@ -124,8 +124,10 @@ class CurvedNavBar extends StatelessWidget {
                             ),
                           ],
                         ),
+                        // A thin 1 dp ring of the bar's colour around the
+                        // brand circle (it was 7 dp).
                         child: Padding(
-                          padding: const EdgeInsets.all(7),
+                          padding: const EdgeInsets.all(1),
                           child: DecoratedBox(
                             decoration: const BoxDecoration(
                               shape: BoxShape.circle,
@@ -147,7 +149,7 @@ class CurvedNavBar extends StatelessWidget {
                                 child: Icon(
                                   items[nearest].selectedIcon,
                                   color: Colors.white,
-                                  size: 22,
+                                  size: 24,
                                 ),
                               ),
                             ),

@@ -2,8 +2,9 @@ import 'dart:io';
 
 import 'package:amigos/l10n/l10n.dart';
 import 'package:flutter/material.dart';
-import 'package:video_player/video_player.dart';
+import '../../widgets/media/full_video_player.dart';
 
+import '../../widgets/media/zoomable_image.dart';
 import '../../models/message_model.dart';
 import '../../services/chat_repository.dart';
 import '../../services/secure_screen.dart';
@@ -28,7 +29,8 @@ class ViewOnceScreen extends StatefulWidget {
 class _ViewOnceScreenState extends State<ViewOnceScreen> {
   File? _file;
   bool _failed = false;
-  VideoPlayerController? _video;
+
+  double? _progress;
 
   bool get _isVideo => widget.message.type == MessageType.video;
 
@@ -40,24 +42,30 @@ class _ViewOnceScreenState extends State<ViewOnceScreen> {
   }
 
   Future<void> _open() async {
-    final file = await ChatRepository.instance.openViewOnce(widget.message);
-    if (!mounted) return;
-    if (file == null) {
-      setState(() => _failed = true);
+    File? file;
+    try {
+      file = await ChatRepository.instance.openViewOnce(
+        widget.message,
+        onProgress: (x) {
+          if (mounted) setState(() => _progress = x);
+        },
+      );
+    } catch (e) {
+      debugPrint('view once failed: $e');
+    }
+    if (!mounted) {
+      // Left while it was downloading: the copy must not stay behind.
+      if (file != null && file.existsSync()) await file.delete();
       return;
     }
-    if (_isVideo) {
-      final controller = VideoPlayerController.file(file);
-      await controller.initialize();
-      await controller.play();
-      _video = controller;
-    }
-    setState(() => _file = file);
+    setState(() {
+      _file = file;
+      _failed = file == null;
+    });
   }
 
   @override
   void dispose() {
-    _video?.dispose();
     SecureScreen.disable();
     // Opened (or tried): it is gone for good either way.
     if (_file != null) {
@@ -75,8 +83,9 @@ class _ViewOnceScreenState extends State<ViewOnceScreen> {
     final file = _file;
     return Scaffold(
       backgroundColor: Colors.black,
+      extendBodyBehindAppBar: _isVideo,
       appBar: AppBar(
-        backgroundColor: Colors.black,
+        backgroundColor: _isVideo ? Colors.transparent : Colors.black,
         foregroundColor: Colors.white,
         iconTheme: const IconThemeData(color: Colors.white),
         title: Text(
@@ -84,22 +93,24 @@ class _ViewOnceScreenState extends State<ViewOnceScreen> {
           style: const TextStyle(color: Colors.white),
         ),
       ),
-      body: Center(
-        child: _failed
-            ? Text(
+      body: _failed
+          ? Center(
+              child: Text(
                 'This photo or video is no longer available'.tr,
                 style: const TextStyle(color: Colors.white70),
                 textAlign: TextAlign.center,
-              )
-            : file == null
-            ? const CircularProgressIndicator(color: Colors.white)
-            : _isVideo
-            ? AspectRatio(
-                aspectRatio: _video!.value.aspectRatio,
-                child: VideoPlayer(_video!),
-              )
-            : InteractiveViewer(child: Image.file(file)),
-      ),
+              ),
+            )
+          : file == null
+          ? Center(child: DownloadProgress(progress: _progress))
+          : _isVideo
+          // No "open in another app": a view-once video stays in Amigos.
+          ? FullVideoPlayer(file: file)
+          : Center(
+              child: ZoomableImage(
+                child: Image.file(file, fit: BoxFit.contain),
+              ),
+            ),
     );
   }
 }

@@ -1,3 +1,5 @@
+import 'live_query.dart';
+import 'secure_media.dart';
 import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -64,18 +66,38 @@ class StoryService {
     bool closeFriends = false,
     List<String> allowed = const [],
     List<StorySticker> stickers = const [],
+
+    /// Encrypted music clip and the song's name.
+    String music = '',
+    String musicName = '',
   }) async {
+    // Photos and videos are uploaded encrypted (see SecureMedia); the key
+    // travels in `media` / `thumb`, readable only as the rules allow.
+    final hasMedia = mediaUrl.isNotEmpty;
+    if (hasMedia && !SecureMedia.isEncrypted(mediaUrl)) {
+      throw ArgumentError('story media must be encrypted');
+    }
     final ref = await _posts.add({
       'userId': _me,
-      'imageUrl': mediaUrl,
+      if (hasMedia) ...{
+        'media': mediaUrl,
+        'mediaVideo': isVideo,
+        if (thumbnailUrl != null && SecureMedia.isEncrypted(thumbnailUrl))
+          'thumb': thumbnailUrl,
+      } else ...{
+        'text': text.trim(),
+        'bg': bg,
+        'font': font,
+      },
       'description': description.trim(),
-      'isVideo': isVideo,
-      'thumbnailUrl': ?thumbnailUrl,
-      if (text.isNotEmpty) ...{'text': text.trim(), 'bg': bg, 'font': font},
       'keep': keep,
       'audience': closeFriends ? 'close' : 'friends',
       if (closeFriends) 'allowed': allowed,
       if (stickers.isNotEmpty) 'stickers': stickers,
+      if (SecureMedia.isEncrypted(music)) ...{
+        'music': music,
+        'musicName': musicName.trim(),
+      },
       // Only stories that are not kept carry a deletion time; the clean-up
       // function removes exactly the documents that have one.
       if (!keep)
@@ -87,7 +109,7 @@ class StoryService {
 
   /// Live poll votes of [storyId] (voter uid → option).
   Stream<Map<String, int>> votes(String storyId) =>
-      _posts.doc(storyId).snapshots().map((d) {
+      _posts.doc(storyId).live().map((d) {
         final raw = (d.data()?['votes'] as Map?) ?? const {};
         return {
           for (final e in raw.entries)
@@ -124,10 +146,12 @@ class StoryService {
       // The clean-up function sweeps leftovers.
     }
     await _posts.doc(post.id).delete();
-    for (final url in [post.imageUrl, post.thumbnailUrl]) {
+    for (final url in [post.imageUrl, post.thumbnailUrl, post.music]) {
       if (url == null || url.isEmpty) continue;
       try {
-        await FirebaseStorage.instance.refFromURL(url).delete();
+        await FirebaseStorage.instance
+            .refFromURL(SecureMedia.urlOf(url))
+            .delete();
       } catch (_) {}
     }
   }
@@ -188,7 +212,7 @@ class StoryService {
       onListen: () {
         for (var i = 0; i < queries.length; i++) {
           subs.add(
-            queries[i].snapshots().listen((snap) {
+            queries[i].live().listen((snap) {
               latest[i] = _parse(snap);
               emit();
             }, onError: out.addError),
@@ -212,7 +236,7 @@ class StoryService {
     if (uid != _me) query = query.where('audience', isEqualTo: 'friends');
     return query
         .orderBy('createdAt', descending: true)
-        .snapshots()
+        .live()
         .map((snap) => _parse(snap).where((p) => p.onProfile).toList());
   }
 
@@ -238,7 +262,7 @@ class StoryService {
 
   Stream<List<Highlight>> highlightsOf(String uid) => _highlights(uid)
       .orderBy('createdAt', descending: true)
-      .snapshots()
+      .live()
       .map((snap) => snap.docs.map(Highlight.fromDoc).toList());
 
   /// Adds [story] to the highlight [title] (created if new). Highlights need
@@ -266,7 +290,7 @@ class StoryService {
   Future<void> deleteHighlight(String id) => _highlights(_me).doc(id).delete();
 
   Stream<PostModel?> one(String postId) =>
-      _posts.doc(postId).snapshots().map((snap) {
+      _posts.doc(postId).live().map((snap) {
         final data = snap.data();
         return data == null ? null : PostModel.fromMap(data, snap.id);
       });
@@ -313,6 +337,13 @@ class StoryService {
   void markSeen(PostModel post) {
     if (post.userId == _me || _me.isEmpty || !post.isLive) return;
     unawaited(_rememberSeen(post.id));
+    countView(post);
+  }
+
+  /// Saves the view the owner counts, once per story, without greying the
+  /// ring (a story seen in the feed still waits to be watched full screen).
+  void countView(PostModel post) {
+    if (post.userId == _me || _me.isEmpty || !post.isLive) return;
     if (!_seen.add(post.id)) return;
     _views(
       post.id,
@@ -325,7 +356,7 @@ class StoryService {
   /// Who viewed [post], newest first. Only its owner may read this.
   Stream<List<String>> viewers(PostModel post) => _views(post.id)
       .orderBy('at', descending: true)
-      .snapshots()
+      .live()
       .map(
         (snap) => snap.docs
             .map((d) => d.id)
@@ -336,12 +367,11 @@ class StoryService {
   // ── Likes (private) ────────────────────────────────────────────────────────
 
   Stream<bool> likedByMe(String postId) =>
-      _likes(postId).doc(_me).snapshots().map((d) => d.exists);
+      _likes(postId).doc(_me).live().map((d) => d.exists);
 
   /// Who liked [post]. Only its owner is allowed to read this.
-  Stream<List<String>> likers(PostModel post) => _likes(
-    post.id,
-  ).snapshots().map((snap) => snap.docs.map((d) => d.id).toList());
+  Stream<List<String>> likers(PostModel post) =>
+      _likes(post.id).live().map((snap) => snap.docs.map((d) => d.id).toList());
 
   /// Likes or unlikes [post]. The first like also tells the owner in chat.
   Future<void> setLiked(PostModel post, bool liked) async {
@@ -352,6 +382,9 @@ class StoryService {
     }
     await ref.set({'at': FieldValue.serverTimestamp()});
     if (post.userId == _me) return;
+    // Liking it means it was seen: counted as a view, which an unlike
+    // does not take back.
+    countView(post);
 
     // Once per story, however often the heart is toggled.
     final prefs = await SharedPreferences.getInstance();
@@ -374,7 +407,17 @@ class StoryService {
   /// story. Throws [StoryChatUnavailable] if they cannot be messaged.
   Future<void> reply(PostModel post, String text) => _toChat(post, text.trim());
 
-  Future<void> _toChat(PostModel post, String text, {bool like = false}) async {
+  /// A quick emoji reaction: arrives in the owner's chat like a reply (with
+  /// the story shown above it), so older app versions show it too.
+  Future<void> react(PostModel post, String emoji) =>
+      _toChat(post, emoji, reaction: emoji);
+
+  Future<void> _toChat(
+    PostModel post,
+    String text, {
+    bool like = false,
+    String? reaction,
+  }) async {
     final owner = post.userId;
     if (owner.isEmpty ||
         owner == _me ||
@@ -400,6 +443,7 @@ class StoryService {
             'f': post.font,
           },
           'like': ?(like ? true : null),
+          'r': ?reaction,
         },
       },
     );

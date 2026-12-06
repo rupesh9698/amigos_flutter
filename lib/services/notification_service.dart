@@ -1,3 +1,4 @@
+import 'call_service.dart';
 import 'app_settings.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -23,6 +24,7 @@ import 'chat_repository.dart';
 import 'notification_art.dart';
 import 'session_service.dart';
 import 'user_cache.dart';
+import 'voice_room_service.dart';
 
 // ── Background entry points (must be top-level) ───────────────────────────────
 
@@ -86,6 +88,13 @@ Future<void> _backgroundNotificationHandler(
   NotificationResponse response,
 ) async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Mute / audio output / end on the ongoing-call notification act on the
+  // call, which lives in the app's own isolate: pass them over.
+  const callActions = {'mute_call', 'speaker_call', 'end_call'};
+  if (callActions.contains(response.actionId)) {
+    await _handOverToApp({'type': '_call_action', 'action': response.actionId});
+    return;
+  }
   await _ensureFirebase();
   if (await _restoredUser() == null) return;
   await NotificationService.instance._handleAction(response, background: true);
@@ -104,7 +113,7 @@ class NotificationService {
   static const String _chatChannel = 'amigos_messages';
   static const String _groupChannel = 'amigos_group_messages';
   static const String _socialChannel = 'amigos_channel'; // everything else
-  static const String _friendsChannel = 'amigos_friends';
+  static const String _friendsChannel = 'amigos_friend_requests';
   static const String _storiesChannel = 'amigos_stories';
   static const String _groupActivityChannel = 'amigos_group_activity';
   static const String _missedCallChannel = 'amigos_missed_calls';
@@ -143,6 +152,12 @@ class NotificationService {
       'Sign-ins to your account on other phones',
     ),
   };
+
+  /// Pushes that pop up on screen like messages: someone wants to be your
+  /// friend, or your account was used on another phone. Stories, group
+  /// activity and the rest still sound, but stay in the list.
+  static const Set<String> _important = {_friendsChannel, _securityChannel};
+
   static const String _iosChatCategory = 'chat_message';
   static const int _maxLines = 8;
 
@@ -242,7 +257,7 @@ class NotificationService {
             c.$1,
             c.$2,
             description: c.$3,
-            importance: c.$1 == _securityChannel
+            importance: _important.contains(c.$1)
                 ? Importance.high
                 : Importance.defaultImportance,
           ),
@@ -287,16 +302,23 @@ class NotificationService {
           vibrationPattern: Int64List.fromList([0, 800, 600, 800, 600, 800]),
         ),
       );
+      // The call you are on: listed with the important notifications (a
+      // "low" channel puts it under Silent), but quiet.
       await android.createNotificationChannel(
         const AndroidNotificationChannel(
-          'call_channel',
-          'Call controls',
-          description: 'Ongoing call',
-          importance: Importance.low,
+          'amigos_ongoing_call',
+          'Ongoing calls',
+          description: 'The call you are on: mute, sound output, end',
+          importance: Importance.defaultImportance,
           enableVibration: false,
           playSound: false,
         ),
       );
+      // A channel's importance cannot change once made: these were replaced
+      // by new ones above (ongoing call was silent, friend requests quiet).
+      for (final old in const ['call_channel', 'amigos_friends']) {
+        await android.deleteNotificationChannel(channelId: old);
+      }
     }
 
     // iOS: we draw foreground notifications ourselves (so an open chat can
@@ -497,6 +519,10 @@ class NotificationService {
   /// foreground it is handled like any foreground push; minimized, it is
   /// shown even for the chat left open on screen.
   Future<void> _handleHandedOver(Map<String, dynamic> data) async {
+    if (data['type'] == '_call_action') {
+      _callAction(data['action']?.toString());
+      return;
+    }
     if (FirebaseAuth.instance.currentUser == null) return;
     final resumed =
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
@@ -578,7 +604,11 @@ class NotificationService {
       await settings.reloadForBackground(uid);
       final convId = _convIdOf(data);
       final from = (data['fromUserId'] ?? data['callerId'] ?? '').toString();
-      if (convId.isNotEmpty && settings.muted.contains(convId)) return;
+      // An @-mention (or @everyone) still gets through a muted group.
+      final mentioned = data['mentioned'] == 'true';
+      if (convId.isNotEmpty && !mentioned && settings.muted.contains(convId)) {
+        return;
+      }
       if (data['isGroup'] != 'true' &&
           type != 'groupMessage' &&
           settings.blocked.contains(from)) {
@@ -863,18 +893,18 @@ class NotificationService {
       // the collapsed view).
       actions: const [
         AndroidNotificationAction(
-          'mark_read',
-          'Mark as read',
-          showsUserInterface: false,
-          cancelNotification: true,
-        ),
-        AndroidNotificationAction(
           'reply',
           'Reply',
           inputs: [AndroidNotificationActionInput(label: 'Message')],
           showsUserInterface: false,
           cancelNotification: false,
           allowGeneratedReplies: true,
+        ),
+        AndroidNotificationAction(
+          'mark_read',
+          'Mark as read',
+          showsUserInterface: false,
+          cancelNotification: true,
         ),
       ],
     );
@@ -954,6 +984,47 @@ class NotificationService {
     } catch (_) {}
   }
 
+  /// "Clear all" in the Notifications screen: every notification shown by
+  /// the app goes, with the message history kept to stack them and the
+  /// pictures cached for them. A call in progress, an incoming call and a
+  /// running download stay (they are not history); reminders still fire.
+  Future<void> clearAllShown() async {
+    const keep = {
+      _incomingCallChannel,
+      _downloadChannel,
+      'amigos_ongoing_call',
+    };
+    try {
+      final android = _local
+          .resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin
+          >();
+      final shown = await _local.getActiveNotifications();
+      for (final n in shown) {
+        if (keep.contains(n.channelId)) continue;
+        final id = n.id;
+        if (id == null) continue;
+        if (android != null) {
+          await android.cancel(id: id, tag: n.tag);
+        } else {
+          await _local.cancel(id: id);
+        }
+      }
+    } catch (e) {
+      debugPrint('clearing notifications failed: $e');
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      for (final k in prefs.getKeys().toList()) {
+        if (k.startsWith('notif_lines_') || k.startsWith('notif_meta_')) {
+          await prefs.remove(k);
+        }
+      }
+      await prefs.remove('notif_active');
+    } catch (_) {}
+    await NotificationArt.clear();
+  }
+
   /// Removes a conversation's notification and its stacked history
   /// (called when the chat is opened).
   Future<void> clearConversationNotifications(String convId) async {
@@ -972,6 +1043,33 @@ class NotificationService {
 
   // ── Reply / mark-as-read straight from the notification ────────────────────
 
+  /// A button on the ongoing-call notification.
+  void _callAction(String? action) {
+    final call = ActiveCallScreenState.activeInstance;
+    if (call == null) {
+      // The buttons of a group voice room's notification.
+      final room = VoiceRoomService.instance;
+      if (!room.active) return;
+      switch (action) {
+        case 'mute_call':
+          unawaited(room.toggleMute());
+        case 'speaker_call':
+          unawaited(room.toggleSpeaker());
+        case 'end_call':
+          unawaited(room.leave());
+      }
+      return;
+    }
+    switch (action) {
+      case 'mute_call':
+        unawaited(call.toggleMute());
+      case 'speaker_call':
+        unawaited(call.nextOutput());
+      case 'end_call':
+        unawaited(call.handleEnd());
+    }
+  }
+
   Future<void> _handleAction(
     NotificationResponse response, {
     required bool background,
@@ -987,11 +1085,9 @@ class NotificationService {
         answerCallRequest.value =
             _decode(response.payload)['callId'] as String?;
       case 'mute_call':
-        ActiveCallScreenState.activeInstance?.toggleMute();
       case 'speaker_call':
-        ActiveCallScreenState.activeInstance?.toggleSpeaker();
       case 'end_call':
-        ActiveCallScreenState.activeInstance?.handleEnd();
+        _callAction(response.actionId);
       case 'voice_reply':
         // Recording needs the app (microphone): open the chat with the
         // recorder already running.
@@ -1148,6 +1244,7 @@ class NotificationService {
     final caller = (data['callerName'] ?? 'Someone').toString();
     final isVideo = data['callType'] == 'video';
     final groupName = (data['groupName'] ?? '').toString();
+    unawaited(CallService.markRinging(callId));
 
     await _local.show(
       id: _callNotificationId(callId),
@@ -1260,6 +1357,14 @@ class NotificationService {
 
   // ── Everything else (likes, comments, friend requests…) ────────────────────
 
+  /// The "X wants to be your friend" notification, once the request is
+  /// answered in the app (it stayed in the list after Accept).
+  Future<void> clearFriendRequest(String fromUserId) async {
+    try {
+      await _local.cancel(id: _id('friendRequest_${fromUserId}_'));
+    } catch (_) {}
+  }
+
   Future<void> _showSocial(Map<String, dynamic> data) async {
     final title = (data['_title'] ?? '').toString();
     final body = (data['_body'] ?? '').toString();
@@ -1268,7 +1373,7 @@ class NotificationService {
 
     final channel =
         _channels[type] ?? (_socialChannel, 'Other', 'Everything else');
-    final urgent = channel.$1 == _securityChannel;
+    final urgent = _important.contains(channel.$1);
     await _local.show(
       id: _id('${type}_${data['fromUserId'] ?? ''}_${data['postId'] ?? ''}'),
       title: title,
@@ -1305,6 +1410,22 @@ class NotificationService {
     final postId = (data['postId'] ?? '').toString();
 
     switch (type) {
+      case 'reminder':
+        // A message reminder: the chat, scrolled to that message.
+        final messageId = (data['messageId'] ?? '').toString();
+        if (groupId.isNotEmpty) {
+          navigator.pushNamedAndRemoveUntil(
+            AppRoutes.groupChat,
+            (route) => route.isFirst,
+            arguments: {'groupId': groupId, 'scrollToMessageId': messageId},
+          );
+        } else if (fromUserId.isNotEmpty) {
+          navigator.pushNamedAndRemoveUntil(
+            AppRoutes.chat,
+            (route) => route.isFirst,
+            arguments: {'otherUid': fromUserId, 'scrollToMessageId': messageId},
+          );
+        }
       case 'message':
         if (fromUserId.isNotEmpty) {
           navigator.pushNamedAndRemoveUntil(

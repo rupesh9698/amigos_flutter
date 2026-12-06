@@ -1,4 +1,3 @@
-
 import 'package:amigos/models/message_model.dart';
 import 'package:amigos/services/chat_repository.dart';
 import 'package:amigos/services/contacts_service.dart';

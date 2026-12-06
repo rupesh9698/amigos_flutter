@@ -1,10 +1,9 @@
+import '../../widgets/common/animations.dart';
 import '../../widgets/common/list_card.dart';
-import '../../widgets/common/blocking_loader.dart';
 import 'group_admin_section.dart';
 import 'package:amigos/l10n/l10n.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:intl/intl.dart';
 import '../../config/app_colors.dart';
 import '../../config/app_routes.dart';
@@ -36,58 +35,6 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
     );
   }
 
-  // ── Delete group (admin only) ─────────────────────────────────────────────
-  Future<void> _handleDeleteGroup(String groupId) async {
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Delete Group'.tr),
-        content: Text(
-          'This will permanently delete the group and all its messages for everyone. This cannot be undone.'
-              .tr,
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: Text('Cancel'.tr),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text('Delete'.tr, style: TextStyle(color: AppColors.error)),
-          ),
-        ],
-      ),
-    );
-
-    if (confirm != true || !mounted) return;
-
-    _leaving = true;
-    // A small "Deleting…" dialog while it runs, then back to the chats.
-    final navigator = Navigator.of(context);
-    final closeLoader = showBlockingLoader(
-      context,
-      icon: Icons.delete_outline_rounded,
-      title: 'Deleting group…'.tr,
-    );
-    Object? error;
-    try {
-      await _firestoreService
-          .deleteGroup(groupId)
-          .timeout(const Duration(seconds: 30));
-    } catch (e) {
-      error = e;
-    }
-    if (error != null) {
-      _leaving = false;
-      closeLoader();
-      if (mounted) {
-        _showSnack('Could not delete the group. Try again.'.tr);
-      }
-      return;
-    }
-    navigator.popUntil((route) => route.isFirst);
-  }
-
   /// Set while this screen is leaving because the group is gone (deleted
   /// here or by another admin), so it is left only once.
   bool _leaving = false;
@@ -104,31 +51,120 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
   /// The group was loaded once (null afterwards means it was deleted).
   bool _hadGroup = false;
 
-  // ── Leave group (non-admin) ───────────────────────────────────────────────
-  Future<void> _handleLeaveGroup(String groupId) async {
-    final confirm = await showDialog<bool>(
+  // ── Leave group ───────────────────────────────────────────────────────
+  /// Like WhatsApp: the chat stays (read-only) and nothing new arrives.
+  /// The only admin picks a new one first; the last member just leaves.
+  Future<void> _handleLeaveGroup(GroupModel group) async {
+    final others = [
+      for (final m in group.members)
+        if (m != _currentUid) m,
+    ];
+    String? newAdmin;
+    if (others.isEmpty) {
+      // Nobody else is left: nothing to ask.
+    } else if (group.isAdmin(_currentUid) &&
+        !group.admins.any((a) => a != _currentUid && others.contains(a))) {
+      newAdmin = await _pickNewAdmin(others);
+      if (newAdmin == null || !mounted) return;
+    } else {
+      final confirm = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('Exit "{name}"?'.tr.replaceAll('{name}', group.name)),
+          content: Text(
+            "You won't get its messages, notifications or calls any more. The chat stays on this phone."
+                .tr,
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text('Cancel'.tr),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text('Exit'.tr, style: TextStyle(color: AppColors.error)),
+            ),
+          ],
+        ),
+      );
+      if (confirm != true) return;
+    }
+
+    try {
+      await _firestoreService.leaveGroup(
+        group: group,
+        userId: _currentUid,
+        newAdmin: newAdmin,
+      );
+    } catch (_) {
+      _showSnack('Could not leave the group. Try again.'.tr);
+      return;
+    }
+    if (!mounted) return;
+    // Back to the chat: it now says "You left" and can't be written in.
+    Navigator.pop(context);
+  }
+
+  /// The only admin leaving: who takes over? Null if cancelled.
+  Future<String?> _pickNewAdmin(List<String> members) async {
+    final users = await Future.wait(members.map(_firestoreService.getUser));
+    if (!mounted) return null;
+    return showModalBottomSheet<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Leave Group'.tr),
-        content: Text('Are you sure you want to leave this group?'.tr),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: Text('Cancel'.tr),
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(ctx).size.height * 0.7,
           ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text('Leave'.tr, style: TextStyle(color: AppColors.error)),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 20, 20, 4),
+                child: Text(
+                  'Choose a new admin'.tr,
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                child: Text(
+                  "You're the only admin. Pick someone to take over, then you'll leave the group."
+                      .tr,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: AppColors.textSecondary),
+                ),
+              ),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (var i = 0; i < members.length; i++)
+                      ListTile(
+                        leading: AppAvatar(
+                          imageUrl: users[i]?.profilePic,
+                          name: users[i]?.name ?? '',
+                          radius: 20,
+                        ),
+                        title: Text(users[i]?.name ?? 'Member'.tr),
+                        subtitle: Text(users[i]?.handle ?? ''),
+                        onTap: () => Navigator.pop(ctx, members[i]),
+                      ),
+                  ],
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
-
-    if (confirm != true) return;
-
-    await _firestoreService.leaveGroup(groupId: groupId, userId: _currentUid);
-    if (!mounted) return;
-    Navigator.popUntil(context, (route) => route.isFirst);
   }
 
   // ── Member popup (admin only) ─────────────────────────────────────────────
@@ -171,25 +207,10 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                 ),
                 child: Row(
                   children: [
-                    CircleAvatar(
+                    AppAvatar(
+                      imageUrl: member.profilePic,
+                      name: member.name,
                       radius: 22,
-                      backgroundColor: AppColors.primary.withValues(
-                        alpha: 0.15,
-                      ),
-                      backgroundImage: member.profilePic.isNotEmpty
-                          ? CachedNetworkImageProvider(member.profilePic)
-                          : null,
-                      child: member.profilePic.isEmpty
-                          ? Text(
-                              member.name.isNotEmpty
-                                  ? member.name[0].toUpperCase()
-                                  : '?',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                                color: AppColors.primary,
-                              ),
-                            )
-                          : null,
                     ),
                     const SizedBox(width: 12),
                     Expanded(
@@ -354,26 +375,10 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                   child: Column(
                     children: [
                       // Group image
-                      CircleAvatar(
+                      AppAvatar(
+                        imageUrl: group.image,
+                        name: group.name,
                         radius: 52,
-                        backgroundColor: AppColors.primary.withValues(
-                          alpha: 0.15,
-                        ),
-                        backgroundImage: group.image.isNotEmpty
-                            ? CachedNetworkImageProvider(group.image)
-                            : null,
-                        child: group.image.isEmpty
-                            ? Text(
-                                group.name.isNotEmpty
-                                    ? group.name[0].toUpperCase()
-                                    : '?',
-                                style: const TextStyle(
-                                  fontSize: 40,
-                                  fontWeight: FontWeight.bold,
-                                  color: AppColors.primary,
-                                ),
-                              )
-                            : null,
                       ),
 
                       const SizedBox(height: 12),
@@ -414,43 +419,48 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
 
                       const SizedBox(height: 24),
 
-                      // ── Admin action buttons ────────────────────────────
-                      if (isAdmin) ...[
+                      if (!group.isMember(_currentUid))
+                        Text(
+                          "You're no longer a member of this group".tr,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: AppColors.textSecondary),
+                        )
+                      else
+                        // Deleting the group is done from the chat list.
                         Row(
                           children: [
-                            Expanded(
-                              child: OutlinedButton.icon(
-                                onPressed: () => Navigator.pushNamed(
-                                  context,
-                                  AppRoutes.groupMembersAdd,
-                                  arguments: group.id,
-                                ),
-                                icon: const Icon(
-                                  Icons.person_add_outlined,
-                                  size: 18,
-                                ),
-                                label: Text('Add Members'.tr),
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: AppColors.primary,
-                                  side: const BorderSide(
-                                    color: AppColors.primary,
+                            if (isAdmin) ...[
+                              Expanded(
+                                child: OutlinedButton.icon(
+                                  onPressed: () => Navigator.pushNamed(
+                                    context,
+                                    AppRoutes.groupMembersAdd,
+                                    arguments: group.id,
                                   ),
-                                  minimumSize: const Size(0, 44),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(10),
+                                  icon: const Icon(
+                                    Icons.person_add_outlined,
+                                    size: 18,
+                                  ),
+                                  label: Text('Add Members'.tr),
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: AppColors.primary,
+                                    side: const BorderSide(
+                                      color: AppColors.primary,
+                                    ),
+                                    minimumSize: const Size(0, 44),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(10),
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: 10),
+                              const SizedBox(width: 10),
+                            ],
                             Expanded(
                               child: OutlinedButton.icon(
-                                onPressed: () => _handleDeleteGroup(group.id),
-                                icon: const Icon(
-                                  Icons.delete_outline,
-                                  size: 18,
-                                ),
-                                label: Text('Delete Group'.tr),
+                                onPressed: () => _handleLeaveGroup(group),
+                                icon: const Icon(Icons.exit_to_app, size: 18),
+                                label: Text('Exit group'.tr),
                                 style: OutlinedButton.styleFrom(
                                   foregroundColor: AppColors.error,
                                   side: const BorderSide(
@@ -465,25 +475,6 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                             ),
                           ],
                         ),
-                      ] else ...[
-                        // Non-admin can only leave
-                        SizedBox(
-                          width: double.infinity,
-                          child: OutlinedButton.icon(
-                            onPressed: () => _handleLeaveGroup(group.id),
-                            icon: const Icon(Icons.exit_to_app, size: 18),
-                            label: Text('Leave Group'.tr),
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: AppColors.error,
-                              side: const BorderSide(color: AppColors.error),
-                              minimumSize: const Size(0, 44),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
                     ],
                   ),
                 ),
@@ -500,7 +491,9 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                   child: Row(
                     children: [
                       Text(
-                        '${group.members.length} Members',
+                        group.members.length == 1
+                            ? '1 Member'
+                            : '${group.members.length} Members',
                         style: TextStyle(
                           fontSize: 15,
                           fontWeight: FontWeight.w700,
@@ -549,26 +542,10 @@ class _GroupInfoScreenState extends State<GroupInfoScreen> {
                                       ),
                                 )
                               : null,
-                          leading: CircleAvatar(
+                          leading: AppAvatar(
+                            imageUrl: user?.profilePic,
+                            name: user?.name ?? '',
                             radius: 24,
-                            backgroundColor: AppColors.primary.withValues(
-                              alpha: 0.15,
-                            ),
-                            backgroundImage:
-                                (user?.profilePic.isNotEmpty ?? false)
-                                ? CachedNetworkImageProvider(user!.profilePic)
-                                : null,
-                            child: (user?.profilePic.isEmpty ?? true)
-                                ? Text(
-                                    user?.name.isNotEmpty == true
-                                        ? user!.name[0].toUpperCase()
-                                        : '?',
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      color: AppColors.primary,
-                                    ),
-                                  )
-                                : null,
                           ),
                           title: Row(
                             children: [

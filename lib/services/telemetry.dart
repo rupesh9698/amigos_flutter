@@ -38,6 +38,8 @@ class Telemetry {
       }
     };
     PlatformDispatcher.instance.onError = (error, stack) {
+      // Debug builds: show it in the log (it was swallowed silently).
+      if (kDebugMode) debugPrint('Uncaught error: $error\n$stack');
       if (enabled && !kDebugMode) {
         FirebaseCrashlytics.instance.recordError(error, stack, fatal: true);
       }

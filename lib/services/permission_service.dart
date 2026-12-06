@@ -4,7 +4,13 @@ import 'package:flutter/material.dart';
 class PermissionService {
   /// Request microphone for voice calls
   static Future<bool> requestMicrophonePermission(BuildContext context) async {
-    final status = await Permission.microphone.request();
+    final statuses = await [
+      Permission.microphone,
+      // Lets the call list Bluetooth headsets (Android 12+ "Nearby devices").
+      // Optional: without it the sound still plays, just not choosable.
+      Permission.bluetoothConnect,
+    ].request();
+    final status = statuses[Permission.microphone] ?? PermissionStatus.denied;
 
     if (status.isPermanentlyDenied && context.mounted) {
       await _showSettingsDialog(
@@ -22,7 +28,11 @@ class PermissionService {
   static Future<bool> requestCameraAndMicPermission(
     BuildContext context,
   ) async {
-    final statuses = await [Permission.camera, Permission.microphone].request();
+    final statuses = await [
+      Permission.camera,
+      Permission.microphone,
+      Permission.bluetoothConnect,
+    ].request();
 
     final cameraGranted = statuses[Permission.camera]?.isGranted ?? false;
     final micGranted = statuses[Permission.microphone]?.isGranted ?? false;

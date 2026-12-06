@@ -13,12 +13,17 @@ class UploadOverlay extends StatelessWidget {
   /// Smaller version for voice notes and documents.
   final bool compact;
 
+  /// Where the ring sits in the bubble (documents: at the end, clear of the
+  /// file name and size).
+  final AlignmentGeometry alignment;
+
   const UploadOverlay({
     super.key,
     required this.messageId,
     required this.failed,
     this.onRetry,
     this.compact = false,
+    this.alignment = Alignment.center,
   });
 
   @override
@@ -69,7 +74,8 @@ class UploadOverlay extends StatelessWidget {
           );
         }
 
-        return Center(
+        return Align(
+          alignment: alignment,
           child: GestureDetector(
             onTap: progress == null ? onRetry : null,
             child: Container(

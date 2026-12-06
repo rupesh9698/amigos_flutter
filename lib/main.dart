@@ -11,6 +11,8 @@ import 'screens/chat/global_search_screen.dart';
 import 'screens/chat/archived_chats_screen.dart';
 import 'screens/settings/settings_screen.dart';
 import 'services/app_settings.dart';
+import 'services/relationships.dart';
+import 'package:firebase_auth/firebase_auth.dart' show FirebaseAuth;
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_app_check/firebase_app_check.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -98,6 +100,12 @@ Future<void> main() async {
   }
 
   await AppSettings.instance.load();
+
+  // Who my friends are, from the first moment someone is signed in (also
+  // when a notification or a share opens the app straight on a screen).
+  FirebaseAuth.instance.authStateChanges().listen((user) {
+    if (user != null) Relationships.start(user.uid);
+  });
 
   TwoPane.routes = appRoutes;
   runApp(const AmigosApp());

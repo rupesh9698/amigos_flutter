@@ -4,7 +4,7 @@ import 'dart:io';
 import 'package:amigos/l10n/l10n.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
-import 'package:image_cropper/image_cropper.dart';
+import '../../screens/shared/image_crop_screen.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../config/app_colors.dart';
@@ -236,18 +236,12 @@ class _StickerTabState extends State<_StickerTab> {
   Future<void> _create() async {
     final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
     if (picked == null || !mounted) return;
-    final cropped = await ImageCropper().cropImage(
-      sourcePath: picked.path,
-      aspectRatio: const CropAspectRatio(ratioX: 1, ratioY: 1),
-      uiSettings: [
-        AndroidUiSettings(
-          toolbarTitle: 'Make a sticker'.tr,
-          toolbarColor: AppColors.primary,
-          toolbarWidgetColor: Colors.white,
-          lockAspectRatio: true,
-        ),
-        IOSUiSettings(title: 'Make a sticker'.tr, aspectRatioLockEnabled: true),
-      ],
+    final cropped = await cropImage(
+      context,
+      path: picked.path,
+      aspect: 1,
+      title: 'Make a sticker'.tr,
+      png: true,
     );
     if (cropped == null || !mounted) return;
     setState(() => _creating = true);

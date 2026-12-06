@@ -1,3 +1,4 @@
+import 'secure_media.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -6,7 +7,6 @@ import 'dart:ui' as ui;
 import 'package:crypto/crypto.dart';
 import 'package:flutter/painting.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
-import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -32,21 +32,31 @@ class NotificationArt {
     return dir;
   }
 
+  /// Deletes every cached notification picture.
+  static Future<void> clear() async {
+    try {
+      final dir = Directory(
+        p.join((await getTemporaryDirectory()).path, 'notif'),
+      );
+      if (dir.existsSync()) await dir.delete(recursive: true);
+    } catch (_) {}
+  }
+
   static String _hash(String s) =>
       sha1.convert(utf8.encode(s)).toString().substring(0, 16);
 
   /// A round PNG of the photo at [url] (cached per photo). Null if there is
   /// no photo or it cannot be fetched quickly.
   static Future<String?> avatar(String? url) async {
-    if (url == null || !url.startsWith('http')) return null;
+    // Profile photos are always encrypted (see SecureMedia).
+    if (url == null || !SecureMedia.isEncrypted(url)) return null;
     try {
       final file = File(p.join((await _dir()).path, 'av_${_hash(url)}.png'));
       if (file.existsSync() && file.lengthSync() > 0) return file.path;
-      final res = await http
-          .get(Uri.parse(url))
-          .timeout(const Duration(seconds: 8));
-      if (res.statusCode != 200) return null;
-      final round = await _circle(res.bodyBytes);
+      final List<int> bytes = await SecureMedia.bytes(
+        url,
+      ).timeout(const Duration(seconds: 10));
+      final round = await _circle(bytes);
       if (round == null) return null;
       await file.writeAsBytes(round, flush: true);
       return file.path;

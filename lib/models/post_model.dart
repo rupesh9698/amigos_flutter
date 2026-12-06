@@ -1,5 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
+import '../services/secure_media.dart';
+
 /// A sticker placed on a story.
 ///
 ///   {t: 'poll', q: 'Pizza?', o: ['Yes', 'No']}
@@ -57,6 +59,11 @@ class PostModel {
   /// Poll answers: voter uid → option index.
   final Map<String, int> votes;
 
+  /// Music: an encrypted 15-second clip (see SecureMedia) and the song's
+  /// name; '' without music.
+  final String music;
+  final String musicName;
+
   PostModel({
     required this.id,
     required this.userId,
@@ -73,7 +80,11 @@ class PostModel {
     this.allowed = const [],
     this.stickers = const [],
     this.votes = const {},
+    this.music = '',
+    this.musicName = '',
   });
+
+  bool get hasMusic => music.isNotEmpty;
 
   bool get isText => imageUrl.isEmpty && text.isNotEmpty;
   bool get closeFriendsOnly => audience == 'close';
@@ -92,19 +103,27 @@ class PostModel {
   int get bgColor => textBackgrounds[bg.clamp(0, textBackgrounds.length - 1)];
 
   factory PostModel.fromMap(Map<String, dynamic> map, String id) {
+    // Photo / video stories are always encrypted: their media is in `media`
+    // (and a video's cover in `thumb`). Anything else is a text story.
+    final raw = map['media'];
+    final media = raw is String && SecureMedia.isEncrypted(raw) ? raw : '';
+    final rawThumb = map['thumb'];
+    final thumb = rawThumb is String && SecureMedia.isEncrypted(rawThumb)
+        ? rawThumb
+        : null;
     return PostModel(
       id: id,
       userId: map['userId'] ?? '',
-      imageUrl: map['imageUrl'] ?? '',
+      imageUrl: media,
       description: map['description'] ?? '',
-      text: (map['text'] ?? '').toString(),
+      text: media.isEmpty ? (map['text'] ?? '').toString() : '',
       bg: (map['bg'] as num?)?.toInt() ?? 0,
       font: (map['font'] as num?)?.toInt() ?? 0,
       createdAt: map['createdAt'] != null
           ? (map['createdAt'] as Timestamp).toDate()
           : DateTime.now(),
-      isVideo: map['isVideo'] ?? false,
-      thumbnailUrl: map['thumbnailUrl'],
+      isVideo: media.isNotEmpty && map['mediaVideo'] == true,
+      thumbnailUrl: thumb,
       keep: map['keep'] == true,
       audience: (map['audience'] ?? 'friends').toString(),
       allowed: List<String>.from(map['allowed'] ?? const []),
@@ -116,6 +135,10 @@ class PostModel {
         for (final e in ((map['votes'] as Map?) ?? const {}).entries)
           if (e.value is num) e.key.toString(): (e.value as num).toInt(),
       },
+      music: map['music'] is String && SecureMedia.isEncrypted(map['music'])
+          ? map['music'] as String
+          : '',
+      musicName: (map['musicName'] ?? '').toString(),
     );
   }
 }

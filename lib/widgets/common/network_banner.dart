@@ -6,6 +6,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
 import '../../config/app_colors.dart';
+import '../../services/chat_repository.dart';
 import '../../services/local_db.dart';
 
 /// A thin bar while the phone is offline: "Waiting for network", plus how
@@ -14,6 +15,11 @@ class NetworkBanner extends StatefulWidget {
   /// Only count messages of this chat (inside a conversation).
   final String? convId;
   const NetworkBanner({super.key, this.convId});
+
+  /// True while the phone has no network at all (any banner keeps it
+  /// current). The chat header uses it so it doesn't claim the other person
+  /// is "online" when this phone can't know.
+  static final ValueNotifier<bool> offline = ValueNotifier(false);
 
   @override
   State<NetworkBanner> createState() => _NetworkBannerState();
@@ -45,7 +51,10 @@ class _NetworkBannerState extends State<NetworkBanner> {
   void _onChange(List<ConnectivityResult> results) {
     final offline =
         results.isEmpty || results.every((r) => r == ConnectivityResult.none);
+    NetworkBanner.offline.value = offline;
     if (!mounted || offline == _offline) return;
+    // Back online: failed sends and downloads try again.
+    if (!offline && _offline) ChatRepository.instance.onBackOnline();
     setState(() => _offline = offline);
     _count?.cancel();
     if (offline) {

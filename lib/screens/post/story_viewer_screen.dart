@@ -1,7 +1,8 @@
+import 'dart:io';
+import '../../services/secure_media.dart';
 import 'dart:async';
 
 import 'package:amigos/l10n/l10n.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,13 +10,13 @@ import 'package:video_player/video_player.dart';
 
 import '../../config/app_colors.dart';
 import '../../config/app_routes.dart';
-import '../../config/cache_config.dart';
 import '../../models/post_model.dart';
 import '../../models/user_model.dart';
 import '../../services/story_service.dart';
 import '../../widgets/chat/conversation_tile.dart' show UserBuilder;
 import '../../widgets/common/animations.dart';
 import '../../widgets/post/story_card.dart' show showStoryReplySheet;
+import 'story_music.dart';
 
 /// One person's stories in the viewer.
 class StoryGroup {
@@ -163,6 +164,9 @@ class _PersonStoriesState extends State<_PersonStories>
   VideoPlayerController? _video;
   bool _loading = true;
 
+  /// The current story's music, if it has any.
+  final StoryMusicPlayback _music = StoryMusicPlayback();
+
   PostModel get _story => widget.group.stories[_index];
   bool get _mine => _story.userId == _me;
 
@@ -179,6 +183,7 @@ class _PersonStoriesState extends State<_PersonStories>
   void dispose() {
     _progress.dispose();
     _video?.dispose();
+    _music.dispose();
     super.dispose();
   }
 
@@ -186,6 +191,7 @@ class _PersonStoriesState extends State<_PersonStories>
   Future<void> _show() async {
     _progress.stop();
     _progress.value = 0;
+    unawaited(_music.stop());
     final old = _video;
     _video = null;
     await old?.dispose();
@@ -194,11 +200,23 @@ class _PersonStoriesState extends State<_PersonStories>
 
     final story = _story;
     if (story.isVideo) {
-      final controller = VideoPlayerController.networkUrl(
-        Uri.parse(story.imageUrl),
-      );
+      // Encrypted: downloaded and opened into a private file first.
+      File? file;
       try {
-        await controller.initialize();
+        file = await SecureMedia.file(story.imageUrl);
+      } catch (e) {
+        debugPrint('story video unavailable: $e');
+      }
+      if (!mounted || story != _story) return;
+      if (file == null) {
+        // Cannot be shown: a short pause on the error, then the next one.
+        _progress.duration = _photoTime;
+        _ready();
+        return;
+      }
+      final controller = VideoPlayerController.file(file);
+      try {
+        await controller.initialize().timeout(const Duration(seconds: 15));
       } catch (_) {}
       if (!mounted || story != _story) {
         await controller.dispose();
@@ -210,10 +228,10 @@ class _PersonStoriesState extends State<_PersonStories>
       await controller.play();
       _ready();
     } else if (story.isText) {
-      _progress.duration = _photoTime;
+      _progress.duration = story.hasMusic ? StoryMusic.clip : _photoTime;
       _ready();
     } else {
-      _progress.duration = _photoTime;
+      _progress.duration = story.hasMusic ? StoryMusic.clip : _photoTime;
       // Image: _ready() is called by the image's frameBuilder.
     }
   }
@@ -222,6 +240,7 @@ class _PersonStoriesState extends State<_PersonStories>
     if (!mounted || !_loading) return;
     setState(() => _loading = false);
     _progress.forward(from: 0);
+    if (_story.hasMusic && !_story.isVideo) unawaited(_music.start(_story.music));
   }
 
   void _forward() {
@@ -245,12 +264,14 @@ class _PersonStoriesState extends State<_PersonStories>
   void _pause() {
     _progress.stop();
     _video?.pause();
+    unawaited(_music.pause());
   }
 
   void _resume() {
     if (_loading) return;
     _progress.forward();
     _video?.play();
+    unawaited(_music.resume());
   }
 
   String _ago(DateTime t) {
@@ -297,31 +318,23 @@ class _PersonStoriesState extends State<_PersonStories>
               ),
             );
     }
-    return CachedNetworkImage(
-      imageUrl: story.imageUrl,
-      cacheManager: StoryCacheManager.instance,
+    const broken = Center(
+      child: Icon(Icons.broken_image_outlined, color: Colors.white54, size: 48),
+    );
+    if (!SecureMedia.isEncrypted(story.imageUrl)) return broken;
+    return RetryingSecureImage(
+      key: ValueKey(story.id),
+      ref: story.imageUrl,
+      story: true,
       fit: BoxFit.contain,
       width: double.infinity,
       height: double.infinity,
-      imageBuilder: (context, provider) {
-        // Shown: start the bar (once).
-        if (_loading) {
-          WidgetsBinding.instance.addPostFrameCallback((_) => _ready());
-        }
-        return Image(image: provider, fit: BoxFit.contain);
-      },
-      errorWidget: (_, _, _) {
-        if (_loading) {
-          WidgetsBinding.instance.addPostFrameCallback((_) => _ready());
-        }
-        return const Center(
-          child: Icon(
-            Icons.broken_image_outlined,
-            color: Colors.white54,
-            size: 48,
-          ),
-        );
-      },
+      placeholder: const SizedBox.expand(),
+      error: broken,
+      // The timer runs only once the picture is up; a picture that cannot
+      // be loaded gets the same short pause, then the next story.
+      onShown: _ready,
+      onFailed: _ready,
     );
   }
 
@@ -414,6 +427,34 @@ class _PersonStoriesState extends State<_PersonStories>
                     ),
                   ],
                 ),
+                if (story.hasMusic && story.musicName.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 46, top: 2),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.music_note_rounded,
+                          color: Colors.white,
+                          size: 15,
+                        ),
+                        const SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            story.musicName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13,
+                              shadows: [
+                                Shadow(blurRadius: 6, color: Colors.black54),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
               ],
             ),
           ),

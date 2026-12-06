@@ -90,7 +90,9 @@ class _JoinGroupScreenState extends State<JoinGroupScreen> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     AppAvatar(
-                      imageUrl: info['image'] as String?,
+                      imageUrl: (info['photo'] as String?)?.isNotEmpty == true
+                          ? info['photo'] as String
+                          : info['image'] as String?,
                       name: (info['name'] ?? '') as String,
                       radius: 46,
                       fallbackIcon: Icons.groups_rounded,

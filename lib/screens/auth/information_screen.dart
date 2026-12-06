@@ -1,10 +1,10 @@
+import '../../services/secure_media.dart';
 import '../../models/user_model.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../../widgets/common/restore_progress.dart';
 import '../../services/restore_task.dart';
 import '../../services/backup_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import 'dart:async';
 import 'package:amigos/l10n/l10n.dart';
 import '../../widgets/common/animations.dart';
@@ -14,7 +14,7 @@ import '../../widgets/common/username_field.dart';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:image_cropper/image_cropper.dart';
+import '../../screens/shared/image_crop_screen.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../../config/app_colors.dart';
 import '../../config/app_routes.dart';
@@ -69,7 +69,9 @@ class _InformationScreenState extends State<InformationScreen> {
     if (p == null || !mounted) return;
     final name = (p['name'] ?? '').toString();
     final username = (p['username'] ?? '').toString();
-    final pic = (p['profilePic'] ?? '').toString();
+    // 'photo' (older backups: 'profilePic'); only an encrypted photo opens.
+    final raw = (p['photo'] ?? p['profilePic'] ?? '').toString();
+    final pic = SecureMedia.isEncrypted(raw) ? raw : '';
     setState(() {
       if (_displayController.text.trim().isEmpty && name.isNotEmpty) {
         _displayController.text = name;
@@ -77,7 +79,11 @@ class _InformationScreenState extends State<InformationScreen> {
       if (_nameController.text.trim().isEmpty && username.isNotEmpty) {
         _nameController.text = username;
       }
-      if (_existingPic.isEmpty && _selectedImage == null && pic.isNotEmpty) {
+      // The restore re-uploads the backed-up photo when the profile's own
+      // no longer opens; that new reference replaces the old one.
+      if (_selectedImage == null &&
+          pic.isNotEmpty &&
+          (_existingPic.isEmpty || p['photoRestored'] == true)) {
         _existingPic = pic;
       }
       if (username.isNotEmpty) _returning = true;
@@ -183,19 +189,13 @@ class _InformationScreenState extends State<InformationScreen> {
       );
       if (picked == null) return;
 
-      final croppedFile = await ImageCropper().cropImage(
-        sourcePath: picked.path,
-        aspectRatio: const CropAspectRatio(ratioX: 1, ratioY: 1),
-        uiSettings: [
-          AndroidUiSettings(
-            toolbarTitle: 'Crop Photo'.tr,
-            toolbarColor: AppColors.primary,
-            toolbarWidgetColor: Colors.white,
-            activeControlsWidgetColor: AppColors.primary,
-            cropStyle: CropStyle.circle,
-            lockAspectRatio: true,
-          ),
-        ],
+      if (!mounted) return;
+      final croppedFile = await cropImage(
+        context,
+        path: picked.path,
+        aspect: 1,
+        circle: true,
+        title: 'Crop Photo'.tr,
       );
 
       if (croppedFile != null) {
@@ -262,6 +262,10 @@ class _InformationScreenState extends State<InformationScreen> {
   }
 
   Future<void> _handleSave() async {
+    // A second tap that lands before the button shows its spinner would run
+    // the whole save again: two uploads, and each one's clean-up deleting
+    // the other's photo; two pops closing the screen underneath as well.
+    if (_isLoading) return;
     if (!_formKey.currentState!.validate()) return;
 
     setState(() {
@@ -296,7 +300,13 @@ class _InformationScreenState extends State<InformationScreen> {
         displayName: _displayController.text,
         profilePic: profilePicUrl,
       );
-      UserCache.instance.clear();
+      UserCache.instance.invalidate();
+      // A replaced photo's old file is no longer needed.
+      if (_existingPic != profilePicUrl) {
+        _storageService
+            .deleteOtherProfilePictures(user.uid, profilePicUrl)
+            .ignore();
+      }
 
       if (!mounted) return;
       if (photoFailed) {
@@ -372,7 +382,7 @@ class _InformationScreenState extends State<InformationScreen> {
                         backgroundImage: _selectedImage != null
                             ? FileImage(_selectedImage!) as ImageProvider
                             : _existingPic.isNotEmpty
-                            ? CachedNetworkImageProvider(_existingPic)
+                            ? SecureMedia.image(_existingPic)
                             : null,
                         child: _selectedImage == null && _existingPic.isEmpty
                             ? const Icon(

@@ -1,11 +1,10 @@
+import '../../services/secure_media.dart';
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 
 import '../../config/app_colors.dart';
-import '../../config/cache_config.dart';
 
 /// Lightweight motion toolkit used across the app.
 ///
@@ -413,18 +412,16 @@ class AppAvatar extends StatelessWidget {
             ),
     );
 
-    Widget avatar = hasImage
+    // Profile and group photos are always encrypted (see SecureMedia).
+    Widget avatar = hasImage && SecureMedia.isEncrypted(imageUrl!)
         ? ClipOval(
-            child: CachedNetworkImage(
-              imageUrl: imageUrl!,
-              cacheManager: ProfileCacheManager.instance,
+            child: RetryingSecureImage(
+              ref: imageUrl!,
               width: size,
               height: size,
-              memCacheWidth: cachePx,
+              decodeWidth: cachePx,
               fit: BoxFit.cover,
-              fadeInDuration: const Duration(milliseconds: 180),
-              placeholder: (_, _) => fallback,
-              errorWidget: (_, _, _) => fallback,
+              placeholder: fallback,
             ),
           )
         : fallback;
@@ -558,3 +555,4 @@ void showAppSnack(
       ),
     );
 }
+

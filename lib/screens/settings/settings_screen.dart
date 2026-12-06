@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:async';
 import '../../widgets/common/blocking_loader.dart';
 import '../../widgets/common/list_card.dart';
@@ -12,8 +13,11 @@ import '../main/fragments/chat_fragment.dart' show openLockedChats;
 import '../../services/app_lock.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+
+import 'wallpaper_screen.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../config/app_colors.dart';
 import '../../config/app_routes.dart';
@@ -176,12 +180,19 @@ class SettingsScreen extends StatelessWidget {
     (AutoDownload.never, 'Never'.tr),
   ];
 
-  static String _fontLabel(double v) => switch (v) {
-    < 1.0 => 'Small'.tr,
-    1.0 => 'Medium'.tr,
-    < 1.2 => 'Large'.tr,
-    _ => 'Extra large'.tr,
-  };
+  /// Amigos on the Play Store, where people rate it and write a review
+  /// (the store app if there is one, else the web page).
+  static Future<void> _openStoreListing() async {
+    final id = (await PackageInfo.fromPlatform()).packageName;
+    final app = Uri.parse('market://details?id=$id');
+    final web = Uri.parse('https://play.google.com/store/apps/details?id=$id');
+    try {
+      if (await launchUrl(app, mode: LaunchMode.externalApplication)) return;
+    } catch (_) {}
+    try {
+      await launchUrl(web, mode: LaunchMode.externalApplication);
+    } catch (_) {}
+  }
 
   /// Turning the lock on or off needs the owner's fingerprint — otherwise
   /// anyone holding the unlocked phone could switch it off.
@@ -206,7 +217,21 @@ class SettingsScreen extends StatelessWidget {
     if (ok) await settings.setAppLock(enable);
   }
 
+  /// A log-out is running: further taps do nothing (it takes a few seconds,
+  /// and repeated taps started it again behind the first).
+  static bool _loggingOut = false;
+
   Future<void> _logout(BuildContext context) async {
+    if (_loggingOut) return;
+    _loggingOut = true;
+    try {
+      await _confirmAndLogout(context);
+    } finally {
+      _loggingOut = false;
+    }
+  }
+
+  Future<void> _confirmAndLogout(BuildContext context) async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -231,17 +256,22 @@ class SettingsScreen extends StatelessWidget {
       ),
     );
     if (ok != true || !context.mounted) return;
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid != null) await AccountsService.instance.forget(uid);
-    if (!context.mounted) return;
-    await context.read<ap.AuthProvider>().logout();
-    if (context.mounted) {
-      Navigator.pushNamedAndRemoveUntil(
-        context,
-        AppRoutes.login,
-        (route) => false,
-      );
-    }
+    final auth = context.read<ap.AuthProvider>();
+    final navigator = Navigator.of(context);
+    // Signing out takes a few seconds (push token, last seen, keys): the
+    // loader shows it is happening and blocks further taps.
+    showBlockingLoader(
+      context,
+      icon: Icons.logout_rounded,
+      title: 'Logging out…'.tr,
+      subtitle: 'Your chats stay safe on this phone.'.tr,
+    );
+    try {
+      final uid = FirebaseAuth.instance.currentUser?.uid;
+      if (uid != null) await AccountsService.instance.forget(uid);
+      await auth.logout().timeout(const Duration(seconds: 20));
+    } catch (_) {}
+    navigator.pushNamedAndRemoveUntil(AppRoutes.login, (route) => false);
   }
 
   /// Other accounts kept on this phone, and "Add account". This account
@@ -500,25 +530,16 @@ class SettingsScreen extends StatelessWidget {
                     shape: BoxShape.circle,
                     border: Border.all(color: AppColors.divider),
                   ),
+                  clipBehavior: Clip.antiAlias,
+                  child: settings.wallpaperPhoto == null
+                      ? null
+                      : Image.file(
+                          File(settings.wallpaperPhoto!.path!),
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => const SizedBox(),
+                        ),
                 ),
-                onTap: () => _pickWallpaper(context, settings),
-              ),
-              SettingsTile(
-                icon: Icons.format_size_rounded,
-                title: 'Font size'.tr,
-                subtitle: _fontLabel(settings.fontScale),
-                onTap: () async {
-                  final picked = await _pickOne<double>(
-                    context,
-                    title: 'Font size'.tr,
-                    current: settings.fontScale,
-                    options: [
-                      for (final v in AppSettings.fontScales)
-                        (v, _fontLabel(v)),
-                    ],
-                  );
-                  if (picked != null) await settings.setFontScale(picked);
-                },
+                onTap: () => openWallpaperScreen(context),
               ),
             ],
           ),
@@ -639,6 +660,12 @@ class SettingsScreen extends StatelessWidget {
                 ),
               ),
               SettingsTile(
+                icon: Icons.star_rate_rounded,
+                title: 'Rate Amigos'.tr,
+                subtitle: 'Rate us or send feedback on the Play Store'.tr,
+                onTap: _openStoreListing,
+              ),
+              SettingsTile(
                 icon: Icons.switch_account_rounded,
                 title: 'Switch account'.tr,
                 subtitle: 'Use another account on this phone'.tr,
@@ -661,63 +688,6 @@ class SettingsScreen extends StatelessWidget {
             ],
           ),
         ],
-      ),
-    );
-  }
-
-  void _pickWallpaper(BuildContext context, AppSettings settings) {
-    showModalBottomSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Chat wallpaper'.tr,
-                style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
-              ),
-              const SizedBox(height: 16),
-              Wrap(
-                spacing: 14,
-                runSpacing: 14,
-                children: [
-                  for (var i = 0; i < AppSettings.wallpapers.length; i++)
-                    PressableScale(
-                      onTap: () {
-                        settings.setWallpaper(i);
-                        Navigator.pop(ctx);
-                      },
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 160),
-                        width: 62,
-                        height: 92,
-                        decoration: BoxDecoration(
-                          color: AppSettings.wallpaperColor(i),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: settings.wallpaper == i
-                                ? AppColors.primary
-                                : AppColors.divider,
-                            width: settings.wallpaper == i ? 2.5 : 1,
-                          ),
-                        ),
-                        child: settings.wallpaper == i
-                            ? const Icon(
-                                Icons.check_circle_rounded,
-                                color: AppColors.primary,
-                              )
-                            : null,
-                      ),
-                    ),
-                ],
-              ),
-            ],
-          ),
-        ),
       ),
     );
   }
@@ -794,9 +764,7 @@ class PrivacySettingsScreen extends StatelessWidget {
               SettingsTile(
                 icon: Icons.block_rounded,
                 title: 'Blocked people'.tr,
-                subtitle: settings.blocked.isEmpty
-                    ? 'None'.tr
-                    : '${settings.blocked.length}',
+                subtitle: blockedSummary(settings.blocked.length),
                 onTap: () => Navigator.push(
                   context,
                   MaterialPageRoute(builder: (_) => const BlockedUsersScreen()),
@@ -910,6 +878,13 @@ class MutedStoriesScreen extends StatelessWidget {
     );
   }
 }
+
+/// "No one blocked", "1 person blocked", "3 people blocked".
+String blockedSummary(int n) => switch (n) {
+  0 => 'No one blocked'.tr,
+  1 => '1 ${'person blocked'.tr}',
+  _ => '$n ${'people blocked'.tr}',
+};
 
 class BlockedUsersScreen extends StatelessWidget {
   const BlockedUsersScreen({super.key});

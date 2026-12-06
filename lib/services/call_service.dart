@@ -1,3 +1,4 @@
+import 'live_query.dart';
 import 'telemetry.dart';
 import 'dart:async';
 import 'dart:math';
@@ -20,7 +21,29 @@ class CallService {
   static bool starting = false;
 
   final FirebaseFirestore _db = FirebaseFirestore.instance;
-  final FirebaseFunctions _functions = FirebaseFunctions.instance;
+
+  /// The call token comes from two copies of the same function: Mumbai and
+  /// the USA (both stay). The one nearer the user is asked first.
+  static const String _asia = 'asia-south1';
+  static const String _us = 'us-central1';
+
+  /// The Americas ask the USA first; everyone else (Asia, the Middle East,
+  /// Africa, Europe, Oceania) asks Mumbai first. Decided by the
+  /// phone number's country code, or the phone's time zone without one.
+  static String get nearestRegion {
+    final phone = FirebaseAuth.instance.currentUser?.phoneNumber ?? '';
+    if (phone.startsWith('+')) {
+      final digits = phone.substring(1);
+      // +1 North America, +5x South / Central America.
+      if (digits.startsWith('1') || digits.startsWith('5')) return _us;
+      // +2x Africa, +3x / +4x Europe, +6x Oceania / SE Asia,
+      // +7 Russia / Kazakhstan, +8x East Asia, +9x South / West Asia.
+      return _asia;
+    }
+    final offset = DateTime.now().timeZoneOffset.inHours;
+    return offset <= -2 ? _us : _asia;
+  }
+
   final String _currentUid = FirebaseAuth.instance.currentUser!.uid;
   final Uuid _uuid = const Uuid();
 
@@ -142,7 +165,7 @@ class CallService {
       .collection('calls')
       .where('callerId', isEqualTo: _currentUid)
       .where('isLink', isEqualTo: true)
-      .snapshots()
+      .live()
       .map(
         (snap) => snap.docs
             .where((d) {
@@ -167,11 +190,31 @@ class CallService {
     required String roomName,
     required String participantName,
   }) async {
+    final args = {'roomName': roomName, 'participantName': participantName};
     try {
-      final result = await _functions.httpsCallable('getLiveKitToken').call({
-        'roomName': roomName,
-        'participantName': participantName,
-      });
+      HttpsCallableResult<dynamic> result;
+      final first = nearestRegion;
+      final second = first == _asia ? _us : _asia;
+      try {
+        result = await FirebaseFunctions.instanceFor(region: first)
+            .httpsCallable(
+              'getLiveKitToken',
+              options: HttpsCallableOptions(
+                timeout: const Duration(seconds: 8),
+              ),
+            )
+            .call(args);
+      } on FirebaseFunctionsException catch (e) {
+        if (e.code == 'unauthenticated' ||
+            e.code == 'permission-denied' ||
+            e.code == 'invalid-argument') {
+          rethrow;
+        }
+        // The other copy if the near one is down or unreachable.
+        result = await FirebaseFunctions.instanceFor(
+          region: second,
+        ).httpsCallable('getLiveKitToken').call(args);
+      }
 
       return {
         'token': result.data['token'] as String,
@@ -189,14 +232,8 @@ class CallService {
         .collection('calls')
         .where('receiverId', isEqualTo: _currentUid)
         .where('status', isEqualTo: 'ringing')
-        .snapshots()
-        .map((snap) {
-          if (snap.docs.isEmpty) return null;
-          final doc = snap.docs.first;
-          final call = CallModel.fromMap(doc.data(), doc.id);
-          if (call.callerId == _currentUid) return null;
-          return call;
-        });
+        .live()
+        .map(_newestRinging);
   }
 
   /// Stream incoming group calls where current user is a member
@@ -205,14 +242,25 @@ class CallService {
         .collection('calls')
         .where('receiverIds', arrayContains: _currentUid)
         .where('status', isEqualTo: 'ringing')
-        .snapshots()
-        .map((snap) {
-          if (snap.docs.isEmpty) return null;
-          final doc = snap.docs.first;
-          final call = CallModel.fromMap(doc.data(), doc.id);
-          if (call.callerId == _currentUid) return null;
-          return call;
-        });
+        .live()
+        .map(_newestRinging);
+  }
+
+  /// The newest call still ringing for me. A call whose caller crashed (or
+  /// went offline) can stay "ringing" for ever; taking the first document
+  /// could pick such a leftover and hide every new call behind it.
+  CallModel? _newestRinging(QuerySnapshot<Map<String, dynamic>> snap) {
+    final now = DateTime.now();
+    CallModel? best;
+    for (final doc in snap.docs) {
+      final call = CallModel.fromMap(doc.data(), doc.id);
+      if (call.callerId == _currentUid) continue;
+      if (now.difference(call.createdAt) > const Duration(seconds: 75)) {
+        continue;
+      }
+      if (best == null || call.createdAt.isAfter(best.createdAt)) best = call;
+    }
+    return best;
   }
 
   /// Combined stream — emits the first non-null incoming call from either source
@@ -225,10 +273,22 @@ class CallService {
 
   // ── Stream a specific call ─────────────────────────────────────────────────
   Stream<CallModel?> streamCall(String callId) {
-    return _db.collection('calls').doc(callId).snapshots().map((snap) {
+    return _db.collection('calls').doc(callId).live().map((snap) {
       if (!snap.exists || snap.data() == null) return null;
       return CallModel.fromMap(snap.data()!, snap.id);
     });
+  }
+
+  /// Tells the caller this phone is ringing ("Calling" → "Ringing").
+  static Future<void> markRinging(String callId) async {
+    if (callId.isEmpty || FirebaseAuth.instance.currentUser == null) return;
+    try {
+      await FirebaseFirestore.instance
+          .collection('calls')
+          .doc(callId)
+          .update({'rangAt': FieldValue.serverTimestamp()})
+          .timeout(const Duration(seconds: 10));
+    } catch (_) {}
   }
 
   // ── End call ───────────────────────────────────────────────────────────────

@@ -6,7 +6,6 @@ import '../../../widgets/common/animations.dart';
 import '../../friend/friends_list_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import '../../../config/app_colors.dart';
 import '../../../config/app_routes.dart';
 import '../../../models/post_model.dart';
@@ -206,22 +205,10 @@ class _ProfileHeader extends StatelessWidget {
                     ),
                   )
                 : null,
-            child: CircleAvatar(
+            child: AppAvatar(
+              imageUrl: user.profilePic,
+              name: user.name,
               radius: 48,
-              backgroundColor: AppColors.primary.withValues(alpha: 0.15),
-              backgroundImage: user.profilePic.isNotEmpty
-                  ? CachedNetworkImageProvider(user.profilePic)
-                  : null,
-              child: user.profilePic.isEmpty
-                  ? Text(
-                      user.name.isNotEmpty ? user.name[0].toUpperCase() : '?',
-                      style: const TextStyle(
-                        fontSize: 36,
-                        fontWeight: FontWeight.bold,
-                        color: AppColors.primary,
-                      ),
-                    )
-                  : null,
             ),
           ),
 

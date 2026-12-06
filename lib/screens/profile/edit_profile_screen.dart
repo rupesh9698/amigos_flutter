@@ -1,17 +1,18 @@
+import '../../services/secure_media.dart';
 import 'package:amigos/l10n/l10n.dart';
 import '../../services/user_cache.dart';
 import '../../services/username_service.dart';
 import '../../widgets/common/username_field.dart';
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:image_cropper/image_cropper.dart';
+import '../../screens/shared/image_crop_screen.dart';
 import '../../config/app_colors.dart';
 import '../../models/user_model.dart';
 import '../../services/storage_service.dart';
 import '../../widgets/common/custom_button.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 
 class EditProfileScreen extends StatefulWidget {
   final UserModel user;
@@ -31,6 +32,9 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
   final ImagePicker _picker = ImagePicker();
 
   File? _newImage;
+
+  /// "Remove photo" was chosen: saving clears the profile picture.
+  bool _removePhoto = false;
   bool _isLoading = false;
   String? _usernameError;
 
@@ -62,30 +66,32 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
       );
       if (picked == null) return;
 
-      final cropped = await ImageCropper().cropImage(
-        sourcePath: picked.path,
-        aspectRatio: const CropAspectRatio(ratioX: 1, ratioY: 1),
-        uiSettings: [
-          AndroidUiSettings(
-            toolbarTitle: 'Crop Photo'.tr,
-            toolbarColor: AppColors.primary,
-            toolbarWidgetColor: Colors.white,
-            activeControlsWidgetColor: AppColors.primary,
-            cropStyle: CropStyle.circle,
-            lockAspectRatio: true,
-          ),
-        ],
+      if (!mounted) return;
+      final cropped = await cropImage(
+        context,
+        path: picked.path,
+        aspect: 1,
+        circle: true,
+        title: 'Crop Photo'.tr,
       );
 
       if (cropped != null) {
-        setState(() => _newImage = File(cropped.path));
+        setState(() {
+          _newImage = File(cropped.path);
+          _removePhoto = false;
+        });
       }
     } catch (e) {
       _showSnack('Failed to pick image.'.tr);
     }
   }
 
+  /// A photo is showing now (a new one picked, or the saved one kept).
+  bool get _hasPhoto =>
+      _newImage != null || (!_removePhoto && widget.user.profilePic.isNotEmpty);
+
   void _showImageSourceSheet() {
+    final canRemove = _hasPhoto;
     showModalBottomSheet(
       context: context,
       shape: const RoundedRectangleBorder(
@@ -133,6 +139,25 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                   _pickImage(ImageSource.gallery);
                 },
               ),
+              if (canRemove)
+                ListTile(
+                  leading: const CircleAvatar(
+                    backgroundColor: AppColors.error,
+                    child: Icon(Icons.delete_outline, color: Colors.white),
+                  ),
+                  title: Text(
+                    'Remove Photo'.tr,
+                    style: const TextStyle(color: AppColors.error),
+                  ),
+                  onTap: () {
+                    Navigator.pop(context);
+                    // Takes effect on Save, like a new photo does.
+                    setState(() {
+                      _newImage = null;
+                      _removePhoto = true;
+                    });
+                  },
+                ),
             ],
           ),
         ),
@@ -141,6 +166,10 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
   }
 
   Future<void> _handleSave() async {
+    // A second tap that lands before the button shows its spinner would run
+    // the whole save again: two uploads, and each one's clean-up deleting
+    // the other's photo; two pops closing the screen underneath as well.
+    if (_isLoading) return;
     if (!_formKey.currentState!.validate()) return;
 
     setState(() {
@@ -150,14 +179,11 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
 
     try {
       final uid = FirebaseAuth.instance.currentUser!.uid;
-      String profilePicUrl = widget.user.profilePic;
+      final oldPic = widget.user.profilePic;
+      String profilePicUrl = _removePhoto ? '' : oldPic;
 
       // Upload new photo if selected
       if (_newImage != null) {
-        // Delete old photo if exists
-        if (profilePicUrl.isNotEmpty) {
-          await _storageService.deleteFileByUrl(profilePicUrl);
-        }
         profilePicUrl = await _storageService.uploadProfilePicture(
           imageFile: _newImage!,
           userId: uid,
@@ -170,7 +196,19 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
         displayName: _displayController.text,
         profilePic: profilePicUrl,
       );
-      UserCache.instance.clear();
+      UserCache.instance.invalidate();
+
+      // Only now that the profile points at the new photo: until then,
+      // everyone (this phone included) still shows the old one.
+      if (oldPic != profilePicUrl) {
+        unawaited(
+          _storageService.deleteOtherProfilePictures(
+            uid,
+            profilePicUrl,
+            removed: profilePicUrl.isEmpty,
+          ),
+        );
+      }
 
       if (!mounted) return;
       _showSnack('Profile updated successfully!'.tr);
@@ -223,13 +261,10 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                       ),
                       backgroundImage: _newImage != null
                           ? FileImage(_newImage!) as ImageProvider
-                          : (widget.user.profilePic.isNotEmpty
-                                ? CachedNetworkImageProvider(
-                                    widget.user.profilePic,
-                                  )
+                          : (_hasPhoto
+                                ? SecureMedia.image(widget.user.profilePic)
                                 : null),
-                      child:
-                          (_newImage == null && widget.user.profilePic.isEmpty)
+                      child: !_hasPhoto
                           ? Text(
                               widget.user.name.isNotEmpty
                                   ? widget.user.name[0].toUpperCase()

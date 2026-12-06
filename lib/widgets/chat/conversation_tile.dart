@@ -1,3 +1,4 @@
+import '../../services/relationships.dart';
 import 'package:amigos/l10n/l10n.dart';
 import '../../services/app_lock.dart';
 import 'dart:async';
@@ -34,6 +35,12 @@ class _UserBuilderState extends State<UserBuilder> {
   void initState() {
     super.initState();
     _listen();
+    Relationships.revision.addListener(_onFriendsChanged);
+  }
+
+  /// A friends-only photo shows once the friend list has arrived.
+  void _onFriendsChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
@@ -56,6 +63,7 @@ class _UserBuilderState extends State<UserBuilder> {
 
   @override
   void dispose() {
+    Relationships.revision.removeListener(_onFriendsChanged);
     _sub?.cancel();
     super.dispose();
   }
@@ -148,10 +156,10 @@ class StoryRingAvatar extends StatelessWidget {
         gradient: ring == StoryRing.unseen
             ? const SweepGradient(
                 colors: [
-                  Color(0xFF7B73FF),
-                  Color(0xFFFF7AA2),
-                  Color(0xFFFFB86B),
-                  Color(0xFF7B73FF),
+                  AppColors.primaryLight,
+                  AppColors.primary,
+                  AppColors.primaryDark,
+                  AppColors.primaryLight,
                 ],
               )
             : null,

@@ -1,3 +1,7 @@
+import '../../services/relationships.dart';
+import '../../services/live_query.dart';
+import '../shared/media_composer_screen.dart';
+import '../../config/system_bars.dart';
 import '../../config/chat_themes.dart';
 import '../../widgets/call/start_call.dart';
 import '../../widgets/common/network_banner.dart';
@@ -24,7 +28,6 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:image_cropper/image_cropper.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
@@ -38,6 +41,7 @@ import '../../models/user_model.dart';
 import '../../services/app_settings.dart';
 import '../../services/call_service.dart';
 import '../../services/chat_repository.dart';
+import '../../services/chat_export.dart';
 import '../../services/e2e/e2e_service.dart';
 import '../../services/firestore_service.dart';
 import '../../services/notification_service.dart';
@@ -46,10 +50,17 @@ import '../../services/storage_service.dart';
 import '../../services/user_cache.dart';
 import '../../widgets/chat/chat_input_bar.dart';
 import '../../widgets/chat/message_bubble.dart';
+import '../../widgets/chat/emoji_picker_sheet.dart';
+import 'locked_chats_screen.dart';
+import '../settings/wallpaper_screen.dart';
+import '../../widgets/chat/chat_wallpaper.dart';
 import '../../widgets/common/animations.dart';
 import '../call/outgoing_call_screen.dart';
 import '../shared/forward_message_screen.dart';
 import 'starred_messages_screen.dart';
+import 'shared_album_screen.dart';
+import 'voice_room_screen.dart';
+import '../../services/reminder_service.dart';
 import 'media_viewer_screen.dart';
 
 /// One screen for both 1:1 and group conversations.
@@ -120,6 +131,29 @@ class _ConversationScreenState extends State<ConversationScreen>
   bool _private = false;
   Map<String, int> _read = const {};
   int _unread = 0;
+
+  /// How many messages were unread when the chat was opened (the first
+  /// look at the conversation), and the oldest of them: a "N unread
+  /// messages" bar sits above it, like WhatsApp.
+  ///
+  /// Read once from the server before this screen marks anything read
+  /// (marking read sets my count to 0 locally at once, so a later look
+  /// would always see 0). Until it is known, nothing is marked read.
+  int? _unreadAtOpen;
+  String? _unreadFromId;
+  bool _unreadShown = false;
+
+  /// The bar's place is final (all unread messages found on the phone, or
+  /// the whole history is loaded).
+  bool _unreadFixed = false;
+  final GlobalKey _unreadKey = GlobalKey();
+
+  /// The rows on screen, for the date shown at the top while scrolling.
+  final Set<_DayProbeState> _probes = {};
+  final GlobalKey _listArea = GlobalKey();
+  DateTime? _floatingDay;
+  bool _floatingVisible = false;
+  Timer? _floatingHide;
   bool _peerTyping = false;
   GroupModel? _group;
   UserModel? _peer;
@@ -141,12 +175,15 @@ class _ConversationScreenState extends State<ConversationScreen>
   Timer? _purgeTimer;
   bool _membersPrimed = false;
 
-  /// A locked chat stays covered until the owner has authenticated here.
-  bool _unlocked = false;
+  /// A locked chat stays covered until the owner has authenticated here
+  /// (or already did, to open the Locked chats list it was opened from).
+  bool _unlocked = LockedChatsScreen.isOpen;
 
   bool get _needsUnlock => _settings.locked.contains(_convId) && !_unlocked;
 
   Future<void> _unlockChat() async {
+    if (!await AppLock.requireScreenLock(context)) return;
+    if (!mounted) return;
     final ok = await AppLock.authenticate('Open this locked chat'.tr);
     if (ok && mounted) setState(() => _unlocked = true);
   }
@@ -159,10 +196,16 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   StreamSubscription<void>? _changeSub;
   StreamSubscription<void>? _liveSub;
+
+  /// The live listener was stopped because the user left / was removed.
+  bool _liveStopped = false;
   StreamSubscription<dynamic>? _convSub;
   StreamSubscription<UserModel?>? _peerSub;
 
   bool get _selecting => _selected.isNotEmpty;
+
+  /// "Message yourself": notes that stay on this phone.
+  bool get _isSelf => !_isGroup && widget.peerUid == _me;
 
   List<String> get _recipients => _isGroup
       ? (_group?.members.where((u) => u != _me).toList() ?? const [])
@@ -177,7 +220,16 @@ class _ConversationScreenState extends State<ConversationScreen>
   bool get _blockedByMe =>
       !_isGroup && _settings.blocked.contains(widget.peerUid);
 
-  bool get _canSend => _isMember && _peerReady && !_blockedByMe;
+  /// 1:1 with someone who is no longer a friend: the history stays, but
+  /// messages, reactions and calls are off (both ways).
+  bool get _notFriends =>
+      !_isGroup &&
+      !_isSelf &&
+      Relationships.loaded &&
+      widget.peerUid != null &&
+      !Relationships.friends.contains(widget.peerUid);
+
+  bool get _canSend => _isMember && _peerReady && !_blockedByMe && !_notFriends;
 
   String get _myUsername => UserCache.instance.peek(_me)?.username ?? '';
 
@@ -212,6 +264,8 @@ class _ConversationScreenState extends State<ConversationScreen>
     NotificationService.instance.currentOpenChatId = _convId;
     NotificationService.instance.clearConversationNotifications(_convId);
     _settings.addListener(_onSettingsChanged);
+    // Removed as a friend (or added back): the input bar follows.
+    Relationships.revision.addListener(_onSettingsChanged);
     if (_needsUnlock) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _unlockChat());
     }
@@ -231,6 +285,8 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
     if (!mounted) return;
 
+    unawaited(_captureUnread());
+    unawaited(ReminderService.instance.load());
     await _reload();
     _changeSub = _repo.watch(_convId).listen((_) => _reload());
 
@@ -244,7 +300,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     _convSub = FirebaseFirestore.instance
         .collection(_isGroup ? 'groups' : 'chats')
         .doc(_convId)
-        .snapshots()
+        .live()
         .listen(_onConversationDoc, onError: (_) {});
 
     if (!_isGroup) {
@@ -298,6 +354,7 @@ class _ConversationScreenState extends State<ConversationScreen>
 
     final delivered = ChatRepository.intMap(data['delivered']);
     final read = ChatRepository.intMap(data['read']);
+    unawaited(_repo.noteReceipts(_convId, data));
     final unreadRaw = data['unreadCount'];
     final unread = unreadRaw is Map && unreadRaw[_me] is num
         ? (unreadRaw[_me] as num).toInt()
@@ -324,11 +381,28 @@ class _ConversationScreenState extends State<ConversationScreen>
       _pinned = List<String>.from(data['pinned'] ?? const []);
       if (_isGroup) _group = group;
     });
+    // Out of the group: nothing new can be read, so stop listening; added
+    // back: listen again.
+    if (group != null && !group.isMember(_me) && _liveSub != null) {
+      _liveSub!.cancel();
+      _liveSub = null;
+      _liveStopped = true;
+    } else if (group != null && group.isMember(_me) && _liveStopped) {
+      _liveStopped = false;
+      _repo.attachLive(_convId, true).then((live) {
+        if (!mounted || _liveSub != null) {
+          live.cancel();
+          return;
+        }
+        _liveSub = live;
+      });
+    }
     final private = data['privateMode'] == true;
     if (private != _private) {
       setState(() => _private = private);
       private ? SecureScreen.enable() : SecureScreen.disable();
     }
+    _placeUnreadBar();
     if (unread > 0) _markRead();
 
     // Group: have every member's profile ready for names and @mentions.
@@ -362,7 +436,9 @@ class _ConversationScreenState extends State<ConversationScreen>
       NotificationService.instance.currentOpenChatId = null;
     }
     _settings.removeListener(_onSettingsChanged);
+    Relationships.revision.removeListener(_onSettingsChanged);
     _purgeTimer?.cancel();
+    _floatingHide?.cancel();
     _searchDebounce?.cancel();
     _changeSub?.cancel();
     _liveSub?.cancel();
@@ -416,6 +492,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         if (_showJumpButton) _newWhileAway += incoming;
       });
 
+      _placeUnreadBar();
       if (incoming > 0 || arrivals.isEmpty) _markRead();
       if (arrivals.any((m) => m.senderId == _me)) _scrollToBottom();
     } finally {
@@ -437,12 +514,117 @@ class _ConversationScreenState extends State<ConversationScreen>
       _reload();
     }
 
+    _updateFloatingDay();
+
     final away = pos.pixels > 420;
     if (away != _showJumpButton) {
       setState(() {
         _showJumpButton = away;
         if (!away) _newWhileAway = 0;
       });
+    }
+  }
+
+  /// Finds the oldest message that was unread on opening (once both the
+  /// count and the messages are here) and scrolls up to it when it is not
+  /// already on screen.
+  ///
+  /// Messages that were unread may still be syncing to the phone when the
+  /// chat opens: until all of them are here, the bar moves up as they come.
+  void _placeUnreadBar() {
+    final n = _unreadAtOpen ?? 0;
+    if (_unreadFixed || n <= 0 || !_loaded || _messages.isEmpty) return;
+    String? id;
+    var seen = 0;
+    for (final m in _messages) {
+      if (m.senderId == _me) continue;
+      id = m.id;
+      if (++seen >= n) break;
+    }
+    if (id == null) return;
+    _unreadFixed = seen >= n || !_hasMore;
+    if (id != _unreadFromId) setState(() => _unreadFromId = id);
+    if (_unreadFixed && seen > 6 && !_unreadShown) {
+      _unreadShown = true;
+      unawaited(_scrollToUnread());
+    }
+  }
+
+  /// My unread count on the conversation document, as it was on opening.
+  Future<void> _captureUnread() async {
+    final ref = FirebaseFirestore.instance
+        .collection(_isGroup ? 'groups' : 'chats')
+        .doc(_convId);
+    int mine(DocumentSnapshot<Map<String, dynamic>> s) {
+      final raw = s.data()?['unreadCount'];
+      return raw is Map && raw[_me] is num ? (raw[_me] as num).toInt() : 0;
+    }
+
+    var n = 0;
+    try {
+      n = mine(await ref.get().timeout(const Duration(seconds: 4)));
+    } catch (_) {
+      try {
+        n = mine(await ref.get(const GetOptions(source: Source.cache)));
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    _unreadAtOpen = n;
+    _placeUnreadBar();
+    _markRead();
+  }
+
+  Future<void> _scrollToUnread() async {
+    // Lazily built list: walk up from the newest until the bar is laid out.
+    for (var i = 0; i < 60; i++) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted || !_scroll.hasClients) return;
+      final ctx = _unreadKey.currentContext;
+      if (ctx != null) {
+        await Scrollable.ensureVisible(
+          // ignore: use_build_context_synchronously
+          ctx,
+          alignment: 0.15,
+          duration: const Duration(milliseconds: 1),
+        );
+        return;
+      }
+      final pos = _scroll.position;
+      if (pos.pixels >= pos.maxScrollExtent) return;
+      _scroll.jumpTo(
+        math.min(pos.maxScrollExtent, pos.pixels + pos.viewportDimension * 0.9),
+      );
+    }
+  }
+
+  /// The day of the message at the top of the list, shown in a pill while
+  /// scrolling (hidden again shortly after it stops).
+  void _updateFloatingDay() {
+    final area = _listArea.currentContext?.findRenderObject();
+    if (area is! RenderBox || !area.attached) return;
+    final top = area.localToGlobal(Offset.zero).dy + 4;
+    DateTime? day;
+    for (final probe in _probes) {
+      final box = probe.context.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) continue;
+      final y = box.localToGlobal(Offset.zero).dy;
+      if (y <= top && y + box.size.height > top) {
+        day = probe.widget.date;
+        break;
+      }
+    }
+    if (day == null) return;
+    _floatingHide?.cancel();
+    _floatingHide = Timer(const Duration(milliseconds: 1400), () {
+      if (mounted) setState(() => _floatingVisible = false);
+    });
+    if (!_floatingVisible || !_sameDay(day, _floatingDay ?? day)) {
+      setState(() {
+        _floatingDay = day;
+        _floatingVisible = true;
+      });
+    } else {
+      _floatingDay = day;
     }
   }
 
@@ -456,7 +638,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   }
 
   void _markRead() {
-    if (!_resumed || !_loaded) return;
+    if (!_resumed || !_loaded || _unreadAtOpen == null) return;
     final route = ModalRoute.of(context);
     if (route != null && !route.isCurrent) return;
     _repo.markRead(
@@ -467,7 +649,8 @@ class _ConversationScreenState extends State<ConversationScreen>
     );
   }
 
-  static bool _isWaitingSchedule(MessageModel m) {
+  bool _isWaitingSchedule(MessageModel m) {
+    if (m.senderId != _me) return false;
     final at = m.extra['sched'];
     return at is int && at > DateTime.now().millisecondsSinceEpoch;
   }
@@ -734,6 +917,72 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   // ── Names ──────────────────────────────────────────────────────────────────
 
+  /// Joined / left / removed, as the user may see them (someone who left
+  /// sees only what happened until then). Nothing from before the user
+  /// deleted the group from their chat list.
+  List<GroupEvent> get _events {
+    if (!_isGroup) return const [];
+    final cleared = AppSettings.instance.clearedGroups[_convId] ?? 0;
+    return [
+      for (final e in _group?.eventsFor(_me) ?? const <GroupEvent>[])
+        if (e.at > cleared) e,
+    ];
+  }
+
+  /// Events after [after] (exclusive) and up to [upTo] (inclusive), in ms.
+  List<GroupEvent> _eventsBetween(int? after, int? upTo) => [
+    for (final e in _events)
+      if ((after == null || e.at > after) && (upTo == null || e.at <= upTo)) e,
+  ];
+
+  String _eventText(GroupEvent e) {
+    String name(String uid) =>
+        uid == _me ? 'You'.tr : (_nameOf(uid) ?? 'Someone'.tr);
+    final who = name(e.uid);
+    final by = e.by.isEmpty ? '' : name(e.by);
+    switch (e.type) {
+      case 'left':
+        return e.uid == _me ? 'You left'.tr : '$who ${'left'.tr}';
+      case 'removed':
+        if (by.isEmpty) {
+          return e.uid == _me
+              ? 'You were removed'.tr
+              : '$who ${'was removed'.tr}';
+        }
+        if (e.uid == _me) return '$by ${'removed you'.tr}';
+        return '$by ${'removed'.tr} $who';
+      case 'created':
+        final title = _group?.name ?? '';
+        final what = title.isEmpty
+            ? 'created this group'.tr
+            : '${'created group'.tr} "$title"';
+        return e.uid == _me ? '${'You'.tr} $what' : '$who $what';
+      case 'joined':
+        return e.uid == _me
+            ? "You joined using this group's invite link".tr
+            : "$who ${"joined using this group's invite link".tr}";
+      default: // added
+        if (by.isEmpty) return '$who ${'was added'.tr}';
+        if (e.uid == _me) return '$by ${'added you'.tr}';
+        return '$by ${'added'.tr} $who';
+    }
+  }
+
+  /// Banners for [events], with a day chip wherever the day changes from
+  /// [dayBefore].
+  List<Widget> _eventRows(List<GroupEvent> events, DateTime? dayBefore) {
+    final out = <Widget>[];
+    var day = dayBefore;
+    for (final e in events) {
+      if (day == null || !_sameDay(day, e.time)) {
+        out.add(_DateChip(date: e.time));
+        day = e.time;
+      }
+      out.add(_EventBanner(text: _eventText(e)));
+    }
+    return out;
+  }
+
   String? _nameOf(String uid) {
     if (uid == _me) return 'You'.tr;
     if (!_isGroup) return _peer?.name;
@@ -747,8 +996,11 @@ class _ConversationScreenState extends State<ConversationScreen>
     return '…';
   }
 
-  String get _title =>
-      _isGroup ? (_group?.name ?? 'Group') : (_peer?.name ?? '');
+  String get _title => _isGroup
+      ? (_group?.name ?? 'Group')
+      : _isSelf
+      ? '${_peer?.name ?? ''} (${'You'.tr})'
+      : (_peer?.name ?? '');
 
   // ── Sending ────────────────────────────────────────────────────────────────
 
@@ -802,34 +1054,258 @@ class _ConversationScreenState extends State<ConversationScreen>
     );
   }
 
-  /// Long-press on Send: pick when the message goes out.
-  Future<void> _scheduleText(String text) async {
+  // ── Message reminders ──────────────────────────────────────────────────────
+
+  /// "Remind me": a notification on this phone at the chosen time that
+  /// opens this chat at the message (or cancels the one already set).
+  Future<void> _remindMe(MessageModel m) async {
+    _clearSelection();
+    final reminders = ReminderService.instance;
+    await reminders.load();
+    if (!mounted) return;
+    final existing = reminders.of(m.id);
     final now = DateTime.now();
-    final day = await showDatePicker(
+    final tonight = DateTime(now.year, now.month, now.day, 20);
+    final tomorrow = DateTime(now.year, now.month, now.day + 1, 9);
+    final choice = await showModalBottomSheet<Object>(
       context: context,
-      initialDate: now,
-      firstDate: now,
-      lastDate: now.add(const Duration(days: 365)),
-      helpText: 'Send on'.tr,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              'Remind me'.tr,
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+            ),
+            if (existing != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  '${'Reminder set for'.tr} '
+                  '${DateFormat('d MMM, h:mm a').format(existing)}',
+                  style: TextStyle(color: AppColors.textSecondary),
+                ),
+              ),
+            const SizedBox(height: 8),
+            for (final (label, at) in [
+              ('In 1 hour'.tr, now.add(const Duration(hours: 1))),
+              ('In 3 hours'.tr, now.add(const Duration(hours: 3))),
+              if (tonight.isAfter(now.add(const Duration(minutes: 30))))
+                ('Tonight, 8 PM'.tr, tonight),
+              ('Tomorrow, 9 AM'.tr, tomorrow),
+            ])
+              ListTile(
+                leading: const Icon(Icons.alarm_rounded),
+                title: Text(label),
+                subtitle: Text(DateFormat('EEE d MMM, h:mm a').format(at)),
+                onTap: () => Navigator.pop(sheet, at),
+              ),
+            ListTile(
+              leading: const Icon(Icons.edit_calendar_rounded),
+              title: Text('Pick a date and time'.tr),
+              onTap: () => Navigator.pop(sheet, 'pick'),
+            ),
+            if (existing != null)
+              ListTile(
+                leading: Icon(Icons.alarm_off_rounded, color: AppColors.error),
+                title: Text(
+                  'Cancel reminder'.tr,
+                  style: TextStyle(color: AppColors.error),
+                ),
+                onTap: () => Navigator.pop(sheet, 'cancel'),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
     );
-    if (day == null || !mounted) return;
-    final time = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay.fromDateTime(now.add(const Duration(minutes: 5))),
-      helpText: 'Send at'.tr,
-    );
-    if (time == null || !mounted) return;
-    final at = DateTime(day.year, day.month, day.day, time.hour, time.minute);
-    if (!at.isAfter(DateTime.now().add(const Duration(minutes: 1)))) {
-      showAppSnack(context, 'Choose a time in the future'.tr);
+    if (choice == null || !mounted) return;
+    if (choice == 'cancel') {
+      await reminders.cancel(m.id);
+      if (mounted) showAppSnack(context, 'Reminder cancelled'.tr);
       return;
     }
-    await _send(type: MessageType.text, text: text, sendAt: at);
+    DateTime? at = choice is DateTime ? choice : null;
+    if (choice == 'pick') {
+      final day = await showDatePicker(
+        context: context,
+        initialDate: now,
+        firstDate: now,
+        lastDate: now.add(const Duration(days: 365)),
+        helpText: 'Remind me on'.tr,
+      );
+      if (day == null || !mounted) return;
+      final time = await showTimePicker(
+        context: context,
+        initialTime: TimeOfDay.fromDateTime(now.add(const Duration(hours: 1))),
+        helpText: 'Remind me at'.tr,
+      );
+      if (time == null || !mounted) return;
+      at = DateTime(day.year, day.month, day.day, time.hour, time.minute);
+    }
+    if (at == null || !at.isAfter(DateTime.now())) {
+      if (mounted) showAppSnack(context, 'Choose a time in the future'.tr);
+      return;
+    }
+    try {
+      await reminders.set(
+        m,
+        at,
+        chatName: _title,
+        peerUid: _isGroup ? null : widget.peerUid,
+      );
+      if (mounted) {
+        showAppSnack(
+          context,
+          '${'I will remind you'.tr} ${DateFormat('EEE d MMM, h:mm a').format(at)}',
+        );
+      }
+    } catch (e) {
+      debugPrint('reminder failed: $e');
+      if (mounted) {
+        showAppSnack(context, 'Could not set the reminder'.tr, error: true);
+      }
+    }
+  }
+
+  /// Long-press on Send: pick when the message goes out.
+  Future<void> _scheduleText(String text) async {
+    final at = await _pickSendTime();
+    if (at == null || !mounted) return;
+    // Same as sending now (link card, @-mentions), just later.
+    await _sendText(text, sendAt: at);
     if (mounted) {
       showAppSnack(
         context,
         '${'Scheduled for'.tr} ${DateFormat('d MMM, h:mm a').format(at)}',
       );
+    }
+  }
+
+  /// Picks a day and time in the future (null if cancelled or in the past).
+  Future<DateTime?> _pickSendTime({DateTime? initial}) async {
+    final now = DateTime.now();
+    final start = initial ?? now.add(const Duration(minutes: 5));
+    final day = await showDatePicker(
+      context: context,
+      initialDate: start,
+      firstDate: now,
+      lastDate: now.add(const Duration(days: 365)),
+      helpText: 'Send on'.tr,
+    );
+    if (day == null || !mounted) return null;
+    final time = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay.fromDateTime(start),
+      helpText: 'Send at'.tr,
+    );
+    if (time == null || !mounted) return null;
+    final at = DateTime(day.year, day.month, day.day, time.hour, time.minute);
+    if (!at.isAfter(DateTime.now().add(const Duration(minutes: 1)))) {
+      showAppSnack(context, 'Choose a time in the future'.tr);
+      return null;
+    }
+    return at;
+  }
+
+  /// This chat's messages waiting to be sent: send now, change the time or
+  /// cancel them.
+  Future<void> _showScheduled() async {
+    final list = await _repo.scheduled(_convId);
+    if (!mounted) return;
+    if (list.isEmpty) {
+      showAppSnack(
+        context,
+        'No scheduled messages. Long-press Send to schedule one.'.tr,
+      );
+      return;
+    }
+    final when = DateFormat('d MMM, h:mm a');
+    final picked = await showModalBottomSheet<(MessageModel, String)>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (sheet) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(sheet).height * 0.7,
+          ),
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.only(bottom: 12),
+            children: [
+              ListTile(
+                title: Text(
+                  'Scheduled messages'.tr,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 18,
+                  ),
+                ),
+              ),
+              for (final m in list)
+                ListTile(
+                  leading: const Icon(
+                    Icons.schedule_send_rounded,
+                    color: AppColors.primary,
+                  ),
+                  title: Text(
+                    m.content.isEmpty ? m.replyLabel : m.content,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    when.format(
+                      DateTime.fromMillisecondsSinceEpoch(
+                        m.extra['sched'] as int,
+                      ),
+                    ),
+                  ),
+                  trailing: PopupMenuButton<String>(
+                    onSelected: (a) => Navigator.pop(sheet, (m, a)),
+                    itemBuilder: (_) => [
+                      PopupMenuItem(value: 'now', child: Text('Send now'.tr)),
+                      PopupMenuItem(
+                        value: 'time',
+                        child: Text('Change time'.tr),
+                      ),
+                      PopupMenuItem(value: 'cancel', child: Text('Cancel'.tr)),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    final (m, action) = picked;
+    try {
+      switch (action) {
+        case 'now':
+          await _repo.reschedule(m, DateTime.now());
+          if (mounted) showAppSnack(context, 'Sending now'.tr);
+        case 'time':
+          final at = await _pickSendTime(
+            initial: DateTime.fromMillisecondsSinceEpoch(
+              m.extra['sched'] as int,
+            ),
+          );
+          if (at == null) return;
+          await _repo.reschedule(m, at);
+          if (mounted) {
+            showAppSnack(
+              context,
+              '${'Scheduled for'.tr} ${DateFormat('d MMM, h:mm a').format(at)}',
+            );
+          }
+        case 'cancel':
+          await _repo.cancelScheduled(m);
+          if (mounted) showAppSnack(context, 'Scheduled message cancelled'.tr);
+      }
+    } catch (_) {
+      if (mounted) showAppSnack(context, 'Could not change it'.tr, error: true);
     }
   }
 
@@ -848,7 +1324,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     ];
   }
 
-  Future<void> _sendText(String text) async {
+  Future<void> _sendText(String text, {DateTime? sendAt}) async {
     if (text.trim().isEmpty) return;
     // A link gets a small title card, looked up here (on the sender's phone)
     // and sent inside the encrypted message.
@@ -860,6 +1336,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       type: MessageType.text,
       text: text,
       extra: {'lp': ?preview, if (mentions.isNotEmpty) 'mn': mentions},
+      sendAt: sendAt,
     );
   }
 
@@ -989,209 +1466,304 @@ class _ConversationScreenState extends State<ConversationScreen>
     await _send(type: MessageType.poll, text: poll['q'] as String, extra: poll);
   }
 
+  // ── Shared albums (groups) ─────────────────────────────────────────────────
+  Future<void> _createSharedAlbum() async {
+    final controller = TextEditingController();
+    final title = await showDialog<String>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: Text('New shared album'.tr),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Everyone in the group can add photos to it.'.tr,
+              style: TextStyle(color: AppColors.textSecondary),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: controller,
+              autofocus: true,
+              maxLength: 60,
+              textCapitalization: TextCapitalization.sentences,
+              decoration: InputDecoration(
+                hintText: 'Album name, like "Goa trip"'.tr,
+              ),
+              onSubmitted: (v) => Navigator.pop(dialog, v),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog),
+            child: Text('Cancel'.tr),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, controller.text),
+            child: Text('Create'.tr),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    final name = title?.trim() ?? '';
+    if (name.isEmpty) return;
+    await _send(
+      type: MessageType.text,
+      // What older apps show.
+      text: '📸 ${'Shared album'.tr}: $name',
+      extra: {'kind': 'galbum', 't': name},
+    );
+  }
+
+  /// Picks photos and sends each into [album] (they show in the chat too).
+  Future<void> _addToAlbum(MessageModel album) async {
+    final List<XFile> picked;
+    try {
+      picked = await _picker.pickMultiImage(limit: 30);
+    } catch (_) {
+      if (mounted) {
+        showAppSnack(context, 'Could not open your photos'.tr, error: true);
+      }
+      return;
+    }
+    if (picked.isEmpty || !mounted) return;
+    final name = (album.extra['t'] ?? '').toString();
+    for (var i = 0; i < picked.length; i++) {
+      await _send(
+        type: MessageType.image,
+        localFile: File(picked[i].path),
+        text: i == 0 ? '📸 ${'Added to'.tr} “$name”' : '',
+        extra: {'gal': album.id},
+      );
+    }
+    if (mounted) {
+      showAppSnack(
+        context,
+        '${picked.length} ${picked.length == 1 ? 'photo'.tr : 'photos'.tr} '
+        '${'added to'.tr} “$name”',
+      );
+    }
+  }
+
+  void _openAlbum(MessageModel album) {
+    _clearSelection();
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => SharedAlbumScreen(
+          convId: _convId,
+          album: album,
+          onAdd: _canSend ? () => _addToAlbum(album) : null,
+          onShowInChat: (id) => _jumpTo(id),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showAlbums() async {
+    final albums = await _repo.albumsOf(_convId);
+    if (!mounted) return;
+    final picked = await showModalBottomSheet<MessageModel>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              'Shared albums'.tr,
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            if (albums.isEmpty)
+              Padding(
+                padding: const EdgeInsets.all(20),
+                child: Text(
+                  'No albums yet. Create one from the attach menu (+).'.tr,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: AppColors.textSecondary),
+                ),
+              ),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final a in albums)
+                    ListTile(
+                      leading: const Icon(Icons.photo_album_rounded),
+                      title: Text((a.extra['t'] ?? 'Album').toString()),
+                      subtitle: Text(
+                        '${_nameOf(a.senderId) ?? ''} · '
+                        '${DateFormat('d MMM yyyy').format(a.timestamp)}',
+                      ),
+                      onTap: () => Navigator.pop(sheet, a),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (picked != null && mounted) _openAlbum(picked);
+  }
+
+  // ── Checklist ──────────────────────────────────────────────────────────────
+  Future<void> _createChecklist() async {
+    final list = await showModalBottomSheet<Map<String, dynamic>>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => const _ChecklistComposer(),
+    );
+    if (list == null) return;
+    await _send(type: MessageType.poll, text: list['q'] as String, extra: list);
+  }
+
+  Future<void> _onChecklist(MessageModel m, Map<String, dynamic> action) async {
+    final recipients = await _resolveRecipients();
+    if (recipients == null) return;
+    if (action['c'] == 'check') {
+      await _repo.checkItem(
+        m,
+        action['k'] as String,
+        action['v'] == true,
+        recipients,
+      );
+      return;
+    }
+    if (!mounted) return;
+    final controller = TextEditingController();
+    final text = await showDialog<String>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: Text('Add item'.tr),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: 200,
+          textCapitalization: TextCapitalization.sentences,
+          onSubmitted: (v) => Navigator.pop(dialog, v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog),
+            child: Text('Cancel'.tr),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, controller.text),
+            child: Text('Add'.tr),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (text == null || text.trim().isEmpty) return;
+    await _repo.addChecklistItem(m, text, recipients);
+  }
+
   Future<void> _vote(MessageModel poll, List<int> choices) async {
     final recipients = await _resolveRecipients();
     if (recipients != null) await _repo.vote(poll, choices, recipients);
   }
 
-  /// A caption, Standard or HD, and (for a single photo / video) "View
-  /// once", then Send. Null = cancelled.
-  Future<({bool hd, bool viewOnce, String caption})?> _askSendOptions({
-    required bool video,
-    bool allowViewOnce = true,
-    int count = 1,
-  }) async {
-    var viewOnce = false;
-    var hd = false;
-    final caption = TextEditingController();
-    final result =
-        await showModalBottomSheet<({bool hd, bool viewOnce, String caption})>(
-          context: context,
-          isScrollControlled: true,
-          builder: (ctx) => StatefulBuilder(
-            builder: (ctx, setSheet) {
-              Widget choice(bool value) => ListTile(
-                leading: Icon(
-                  value ? Icons.hd_outlined : Icons.sd_outlined,
-                  color: AppColors.primary,
-                ),
-                title: Text(value ? 'HD quality'.tr : 'Standard quality'.tr),
-                subtitle: Text(
-                  value
-                      ? (video
-                            ? 'Sent as recorded. Larger and slower to send.'.tr
-                            : 'Sent in full quality. Larger and slower to send.'
-                                  .tr)
-                      : 'Smaller and faster to send. Recommended.'.tr,
-                ),
-                trailing: Icon(
-                  hd == value
-                      ? Icons.radio_button_checked_rounded
-                      : Icons.radio_button_off_rounded,
-                  color: hd == value
-                      ? AppColors.primary
-                      : AppColors.textSecondary,
-                ),
-                onTap: () => setSheet(() => hd = value),
-              );
-              return Padding(
-                // Stays above the keyboard while the caption is typed.
-                padding: EdgeInsets.only(
-                  bottom: MediaQuery.viewInsetsOf(ctx).bottom,
-                ),
-                child: SafeArea(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 18, 16, 4),
-                        child: TextField(
-                          controller: caption,
-                          minLines: 1,
-                          maxLines: 4,
-                          maxLength: 1024,
-                          textCapitalization: TextCapitalization.sentences,
-                          keyboardType: TextInputType.multiline,
-                          decoration: InputDecoration(
-                            hintText: 'Add a caption…'.tr,
-                            prefixIcon: const Icon(Icons.short_text_rounded),
-                            counterText: '',
-                          ),
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(22, 12, 22, 6),
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            video ? 'Video quality'.tr : 'Photo quality'.tr,
-                            style: TextStyle(
-                              fontSize: 17,
-                              fontWeight: FontWeight.w800,
-                              color: AppColors.textPrimary,
-                            ),
-                          ),
-                        ),
-                      ),
-                      if (allowViewOnce)
-                        SwitchListTile.adaptive(
-                          secondary: const Icon(
-                            Icons.looks_one_outlined,
-                            color: AppColors.primary,
-                          ),
-                          title: Text('View once'.tr),
-                          subtitle: Text(
-                            'Can be opened one time, then it disappears.'.tr,
-                          ),
-                          value: viewOnce,
-                          onChanged: (v) => setSheet(() => viewOnce = v),
-                        ),
-                      choice(false),
-                      choice(true),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-                        child: SizedBox(
-                          width: double.infinity,
-                          height: 50,
-                          child: FilledButton.icon(
-                            onPressed: () => Navigator.pop(ctx, (
-                              hd: hd,
-                              viewOnce: viewOnce,
-                              caption: caption.text.trim(),
-                            )),
-                            icon: const Icon(Icons.send_rounded, size: 20),
-                            label: Text(
-                              count > 1 ? '${'Send'.tr} ($count)' : 'Send'.tr,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w700,
-                                fontSize: 16,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              );
+  /// Preview, edit, caption, quality and "view once" on one screen, then
+  /// sent: photos of one pick go as an album, videos one by one.
+  Future<void> _composeAndSend(List<ComposerItem> items) async {
+    if (items.isEmpty || !mounted) return;
+    final result = await composeMedia(
+      context,
+      items: items,
+      sendTo: _isGroup ? _group?.name : _peer?.name,
+    );
+    if (result == null || !mounted) return;
+    final photos = result.items.where((i) => !i.isVideo).toList();
+    final videos = result.items.where((i) => i.isVideo).toList();
+    var captionUsed = false;
+    String takeCaption() {
+      if (captionUsed) return '';
+      captionUsed = true;
+      return result.caption;
+    }
+
+    try {
+      if (photos.length > 1) {
+        // Separate photos that the chat shows as one grid.
+        final id = DateTime.now().microsecondsSinceEpoch.toString();
+        for (var i = 0; i < photos.length; i++) {
+          await _send(
+            type: MessageType.image,
+            // The caption goes with the first photo of the album.
+            text: i == 0 ? takeCaption() : '',
+            localFile: photos[i].file,
+            extra: {
+              'al': id,
+              'ai': i,
+              'an': photos.length,
+              if (result.hd) 'hd': true,
             },
-          ),
+          );
+        }
+      } else if (photos.length == 1) {
+        await _send(
+          type: MessageType.image,
+          text: takeCaption(),
+          localFile: photos.first.file,
+          extra: {if (result.hd) 'hd': true, if (result.viewOnce) 'vo': true},
         );
-    caption.dispose();
-    return result;
+      }
+      for (final v in videos) {
+        // The cover picture shows in the bubble while the video uploads.
+        final thumbnail = await _storage.videoThumbnailBytes(v.file.path);
+        await _send(
+          type: MessageType.video,
+          text: takeCaption(),
+          localFile: v.file,
+          localThumbnail: thumbnail,
+          extra: {if (result.hd) 'hd': true, if (result.viewOnce) 'vo': true},
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        showAppSnack(context, 'Could not send. Try again.'.tr, error: true);
+      }
+    }
   }
 
   Future<void> _pickAndSendImage(ImageSource source) async {
     try {
       final List<XFile> picked;
       if (source == ImageSource.gallery) {
-        picked = await _picker.pickMultiImage(limit: 30);
+        // Photos and videos together, like the system gallery.
+        picked = await _picker.pickMultipleMedia(limit: 30);
       } else {
         final one = await _picker.pickImage(source: source);
         picked = one == null ? const [] : [one];
       }
       if (picked.isEmpty || !mounted) return;
-
-      final album = picked.length > 1;
-      final options = await _askSendOptions(
-        video: false,
-        allowViewOnce: !album,
-        count: picked.length,
-      );
-      if (options == null || !mounted) return;
-
-      if (album) {
-        // Sent as separate photos that the chat shows as one grid.
-        final id = DateTime.now().microsecondsSinceEpoch.toString();
-        for (var i = 0; i < picked.length; i++) {
-          await _send(
-            type: MessageType.image,
-            // The caption goes with the first photo of the album.
-            text: i == 0 ? options.caption : '',
-            localFile: File(picked[i].path),
-            extra: {
-              'al': id,
-              'ai': i,
-              'an': picked.length,
-              if (options.hd) 'hd': true,
-            },
-          );
-        }
-        return;
-      }
-
-      var file = File(picked.first.path);
-      if (!options.hd && !options.viewOnce) {
-        // Standard: crop if wanted; compression happens while uploading.
-        // (HD skips both: the picture goes exactly as it is.)
-        final cropped = await ImageCropper().cropImage(
-          sourcePath: file.path,
-          uiSettings: [
-            AndroidUiSettings(
-              toolbarTitle: 'Edit photo'.tr,
-              toolbarColor: AppColors.primary,
-              toolbarWidgetColor: Colors.white,
-              activeControlsWidgetColor: AppColors.primary,
-              cropStyle: CropStyle.rectangle,
-              lockAspectRatio: false,
-            ),
-            IOSUiSettings(title: 'Edit photo'.tr),
-          ],
-        );
-        if (cropped == null || !mounted) return;
-        file = File(cropped.path);
-      }
-      await _send(
-        type: MessageType.image,
-        text: options.caption,
-        localFile: file,
-        extra: {if (options.hd) 'hd': true, if (options.viewOnce) 'vo': true},
-      );
+      await _composeAndSend([
+        for (final p in picked)
+          ComposerItem(File(p.path), isVideo: _isVideoPath(p)),
+      ]);
     } catch (e) {
       if (mounted) {
         showAppSnack(context, 'Could not send the photo'.tr, error: true);
       }
     }
+  }
+
+  static bool _isVideoPath(XFile f) {
+    final mime = f.mimeType ?? '';
+    if (mime.startsWith('video/')) return true;
+    final p = f.path.toLowerCase();
+    return p.endsWith('.mp4') ||
+        p.endsWith('.mov') ||
+        p.endsWith('.3gp') ||
+        p.endsWith('.webm') ||
+        p.endsWith('.mkv');
   }
 
   Future<void> _pickAndSendVideo(ImageSource source) async {
@@ -1201,17 +1773,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         maxDuration: const Duration(minutes: 5),
       );
       if (picked == null || !mounted) return;
-      final options = await _askSendOptions(video: true);
-      if (options == null || !mounted) return;
-      // The cover picture shows in the bubble while the video uploads.
-      final thumbnail = await _storage.videoThumbnailBytes(picked.path);
-      await _send(
-        type: MessageType.video,
-        text: options.caption,
-        localFile: File(picked.path),
-        localThumbnail: thumbnail,
-        extra: {if (options.hd) 'hd': true, if (options.viewOnce) 'vo': true},
-      );
+      await _composeAndSend([ComposerItem(File(picked.path), isVideo: true)]);
     } catch (e) {
       if (mounted) {
         showAppSnack(context, 'Could not send the video'.tr, error: true);
@@ -1325,28 +1887,28 @@ class _ConversationScreenState extends State<ConversationScreen>
                       0,
                       Icons.photo_camera_rounded,
                       'Camera'.tr,
-                      AppColors.primary,
+                      const Color(0xFF5B5BD6),
                       () => _pickAndSendImage(ImageSource.camera),
                     ),
                     option(
                       1,
                       Icons.videocam_rounded,
                       'Record'.tr,
-                      AppColors.accent,
+                      const Color(0xFFE5484D),
                       () => _pickAndSendVideo(ImageSource.camera),
                     ),
                     option(
                       2,
                       Icons.photo_library_rounded,
                       'Photo'.tr,
-                      AppColors.success,
+                      const Color(0xFF30A46C),
                       () => _pickAndSendImage(ImageSource.gallery),
                     ),
                     option(
                       3,
                       Icons.video_library_rounded,
                       'Video'.tr,
-                      AppColors.warning,
+                      const Color(0xFFF76B15),
                       () => _pickAndSendVideo(ImageSource.gallery),
                     ),
                   ],
@@ -1359,28 +1921,28 @@ class _ConversationScreenState extends State<ConversationScreen>
                       4,
                       Icons.insert_drive_file_rounded,
                       'Document'.tr,
-                      const Color(0xFF5B8DEF),
+                      const Color(0xFF0090FF),
                       _sendDocument,
                     ),
                     option(
                       5,
                       Icons.location_on_rounded,
                       'Location'.tr,
-                      const Color(0xFFE5534B),
+                      const Color(0xFF12A594),
                       _sendLocation,
                     ),
                     option(
                       6,
                       Icons.person_rounded,
                       'Contact'.tr,
-                      const Color(0xFF1B9AAA),
+                      const Color(0xFF8E4EC6),
                       _sendContact,
                     ),
                     option(
                       7,
                       Icons.poll_rounded,
                       'Poll'.tr,
-                      const Color(0xFF9B59D0),
+                      const Color(0xFFAD7F58),
                       _createPoll,
                     ),
                   ],
@@ -1393,19 +1955,34 @@ class _ConversationScreenState extends State<ConversationScreen>
                       8,
                       Icons.gif_box_rounded,
                       'GIF'.tr,
-                      const Color(0xFF00A884),
+                      const Color(0xFFD6409F),
                       () => _sendGifOrSticker(stickers: false),
                     ),
                     option(
                       9,
                       Icons.emoji_emotions_rounded,
                       'Sticker'.tr,
-                      const Color(0xFFF5A524),
+                      const Color(0xFFD4A20B),
                       () => _sendGifOrSticker(stickers: true),
                     ),
-                    // Keep the two-option row aligned with the rows above.
-                    const SizedBox(width: 58),
-                    const SizedBox(width: 58),
+                    option(
+                      10,
+                      Icons.checklist_rounded,
+                      'Checklist'.tr,
+                      const Color(0xFF3E63DD),
+                      _createChecklist,
+                    ),
+                    if (_isGroup)
+                      option(
+                        11,
+                        Icons.photo_album_rounded,
+                        'Album'.tr,
+                        const Color(0xFFE54666),
+                        _createSharedAlbum,
+                      )
+                    else
+                      // Keep the row aligned with the rows above.
+                      const SizedBox(width: 58),
                   ],
                 ),
               ],
@@ -1615,13 +2192,80 @@ class _ConversationScreenState extends State<ConversationScreen>
     '😮',
     '😢',
     '🙏',
+    '🔥',
+    '🎉',
   ];
+
+  /// "+" after the quick reactions: react with any emoji.
+  Future<void> _reactWithAny(MessageModel m) async {
+    _clearSelection();
+    final emoji = await showEmojiPickerSheet(context);
+    if (emoji == null || !mounted) return;
+    await _react(m, m.reactions[_me] == emoji ? null : emoji);
+  }
+
+  /// Who reacted with what (tap the reactions under a message). Tapping
+  /// my own row takes my reaction back.
+  void _showReactions(MessageModel m) {
+    final entries = m.reactions.entries.toList()
+      ..sort((a, b) => a.key == _me ? -1 : (b.key == _me ? 1 : 0));
+    showModalBottomSheet<void>(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(ctx).height * 0.6,
+          ),
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 18, 20, 6),
+                child: Text(
+                  '${'Reactions'.tr} · ${entries.length}',
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              for (final e in entries)
+                ListTile(
+                  title: Text(e.key == _me ? 'You'.tr : (_nameOf(e.key) ?? '')),
+                  subtitle: e.key == _me && _canSend
+                      ? Text('Tap to remove'.tr)
+                      : null,
+                  trailing: Text(e.value, style: const TextStyle(fontSize: 24)),
+                  onTap: e.key == _me && _canSend
+                      ? () {
+                          Navigator.pop(ctx);
+                          _react(m, null);
+                        }
+                      : null,
+                ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   static const Duration _editWindow = Duration(minutes: 15);
 
   bool _canEdit(MessageModel m) =>
       m.senderId == _me &&
-      m.type == MessageType.text &&
+      (m.type == MessageType.text ||
+          // A photo or video's caption.
+          ((m.type == MessageType.image || m.type == MessageType.video) &&
+              m.content.trim().isNotEmpty &&
+              m.extra['vo'] != true)) &&
+      m.extra['story'] == null &&
+      // Not sent yet: the edit would reach the others before the message.
+      !_isWaitingSchedule(m) &&
       !m.isDeleted &&
       m.status != MessageStatus.sending &&
       m.status != MessageStatus.failed &&
@@ -1640,7 +2284,9 @@ class _ConversationScreenState extends State<ConversationScreen>
     final text = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Edit message'.tr),
+        title: Text(
+          m.type == MessageType.text ? 'Edit message'.tr : 'Edit caption'.tr,
+        ),
         content: TextField(
           controller: controller,
           autofocus: true,
@@ -1671,25 +2317,60 @@ class _ConversationScreenState extends State<ConversationScreen>
     if (recipients != null) await _repo.editMessage(m, text, recipients);
   }
 
-  /// Who has received and read one of my messages.
-  void _showInfo(MessageModel m) {
+  /// Who has received and read one of my messages, and when.
+  Future<void> _showInfo(MessageModel m) async {
     _clearSelection();
     final others = _recipients;
-    final time = DateFormat('d MMM, h:mm a');
+    final times = {
+      for (final uid in others) uid: await _repo.receiptTimes(m, uid),
+    };
+    if (!mounted) return;
+    final when = DateFormat('d MMM, h:mm a');
+    bool hasRead(String uid) => (_read[uid] ?? 0) >= m.clientTs;
+    bool hasGot(String uid) =>
+        hasRead(uid) || (_delivered[uid] ?? 0) >= m.clientTs;
+    final readBy = others.where(hasRead).toList();
+    final deliveredTo = others.where((u) => hasGot(u) && !hasRead(u)).toList();
+    final waiting = others.where((u) => !hasGot(u)).toList();
 
-    String state(String uid) {
-      if ((_read[uid] ?? 0) >= m.clientTs) return 'Read'.tr;
-      if ((_delivered[uid] ?? 0) >= m.clientTs) return 'Delivered'.tr;
-      return 'Sent'.tr;
-    }
+    Widget person(String uid, DateTime? at, IconData icon, Color color) =>
+        ListTile(
+          dense: true,
+          leading: AppAvatar(
+            imageUrl: UserCache.instance.peek(uid)?.profilePic,
+            name: _nameOf(uid) ?? '',
+            radius: 18,
+          ),
+          title: Text(_nameOf(uid) ?? ''),
+          subtitle: at == null ? null : Text(when.format(at)),
+          trailing: Icon(icon, size: 18, color: color),
+        );
 
-    showModalBottomSheet<void>(
+    Widget heading(String text, IconData icon, Color color) => Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 2),
+      child: Row(
+        children: [
+          Icon(icon, size: 18, color: color),
+          const SizedBox(width: 8),
+          Text(
+            text,
+            style: TextStyle(
+              fontWeight: FontWeight.w700,
+              color: AppColors.textSecondary,
+            ),
+          ),
+        ],
+      ),
+    );
+
+    await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
+      isScrollControlled: true,
       builder: (ctx) => SafeArea(
         child: ConstrainedBox(
           constraints: BoxConstraints(
-            maxHeight: MediaQuery.sizeOf(ctx).height * 0.6,
+            maxHeight: MediaQuery.sizeOf(ctx).height * 0.7,
           ),
           child: ListView(
             shrinkWrap: true,
@@ -1698,33 +2379,67 @@ class _ConversationScreenState extends State<ConversationScreen>
               ListTile(
                 title: Text(
                   'Message info'.tr,
-                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
-                ),
-                subtitle: Text('Sent ${time.format(m.timestamp)}'),
-              ),
-              for (final uid in others)
-                ListTile(
-                  leading: AppAvatar(
-                    imageUrl: UserCache.instance.peek(uid)?.profilePic,
-                    name: _nameOf(uid) ?? '',
-                    radius: 20,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 18,
                   ),
-                  title: Text(_nameOf(uid) ?? ''),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        state(uid) == 'Sent'
-                            ? Icons.done_rounded
-                            : Icons.done_all_rounded,
-                        size: 18,
-                        color: state(uid) == 'Read'
-                            ? AppColors.primary
-                            : AppColors.textSecondary,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(state(uid)),
-                    ],
+                ),
+                subtitle: Text(
+                  '${'Sent'.tr} ${when.format(m.timestamp)}'
+                  '${m.isEdited ? ' · ${'edited'.tr}' : ''}',
+                ),
+              ),
+              if (readBy.isNotEmpty) ...[
+                heading(
+                  'Read by'.tr,
+                  Icons.done_all_rounded,
+                  AppColors.primary,
+                ),
+                for (final uid in readBy)
+                  person(
+                    uid,
+                    times[uid]?.read,
+                    Icons.done_all_rounded,
+                    AppColors.primary,
+                  ),
+              ],
+              if (deliveredTo.isNotEmpty) ...[
+                heading(
+                  'Delivered to'.tr,
+                  Icons.done_all_rounded,
+                  AppColors.textSecondary,
+                ),
+                for (final uid in deliveredTo)
+                  person(
+                    uid,
+                    times[uid]?.delivered,
+                    Icons.done_all_rounded,
+                    AppColors.textSecondary,
+                  ),
+              ],
+              if (waiting.isNotEmpty) ...[
+                heading(
+                  'Not delivered yet'.tr,
+                  Icons.done_rounded,
+                  AppColors.textSecondary,
+                ),
+                for (final uid in waiting)
+                  person(
+                    uid,
+                    null,
+                    Icons.done_rounded,
+                    AppColors.textSecondary,
+                  ),
+              ],
+              if (_isGroup)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+                  child: Text(
+                    'People who turned off read receipts show as delivered.'.tr,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: AppColors.textSecondary,
+                    ),
                   ),
                 ),
             ],
@@ -1749,6 +2464,15 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   ChatTheme? get _theme => ChatTheme.of(_settings.chatThemes[_convId]);
 
+  /// The colour standing for this chat's wallpaper in the theme sheet.
+  Color get _wallpaperSwatch {
+    final wp = _settings.wallpaperFor(_convId);
+    if (wp == null || wp.isPhoto) {
+      return AppColors.dark ? const Color(0xFF272A36) : const Color(0xFFE1E1EC);
+    }
+    return AppSettings.wallpaperColor(wp.color!);
+  }
+
   void _pickTheme() {
     final current = _settings.chatThemes[_convId];
     showModalBottomSheet<void>(
@@ -1772,7 +2496,10 @@ class _ConversationScreenState extends State<ConversationScreen>
               ),
               const SizedBox(height: 4),
               Text(
-                'Only for this chat, only on this phone.'.tr,
+                _settings.wallpaperFor(_convId) == null
+                    ? 'Only for this chat, only on this phone.'.tr
+                    : 'Your wallpaper stays; only the bubble colours change.'
+                          .tr,
                 style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
               ),
               const SizedBox(height: 16),
@@ -1820,9 +2547,9 @@ class _ConversationScreenState extends State<ConversationScreen>
               width: double.infinity,
               padding: const EdgeInsets.all(8),
               decoration: BoxDecoration(
-                color:
-                    theme?.background ??
-                    AppSettings.wallpaperColor(_settings.wallpaper),
+                color: _settings.wallpaperFor(_convId) == null
+                    ? theme?.background ?? AppSettings.wallpaperColor(0)
+                    : _wallpaperSwatch,
                 borderRadius: BorderRadius.circular(14),
                 border: Border.all(
                   color: selected ? AppColors.primary : AppColors.divider,
@@ -2031,16 +2758,16 @@ class _ConversationScreenState extends State<ConversationScreen>
   Future<void> _toggleBlock() async {
     final peer = widget.peerUid!;
     if (_blockedByMe) {
-      await _settings.setBlocked(peer, false);
+      await FirestoreService().unblock(peer);
       return;
     }
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text('Block ${_peer?.name ?? 'this person'}?'),
-        content: const Text(
-          'They will not be able to message or call you. They are not told '
-          'that you blocked them.',
+        content: Text(
+          'They will be removed from your friends. Neither of you can send messages, calls or friend requests, and they will not see your photo, online status or stories. Your chat stays. They are not told that you blocked them.'
+              .tr,
         ),
         actions: [
           TextButton(
@@ -2054,7 +2781,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         ],
       ),
     );
-    if (ok == true) await _settings.setBlocked(peer, true);
+    if (ok == true) await FirestoreService().block(me: _me, other: peer);
   }
 
   // ── Search ─────────────────────────────────────────────────────────────────
@@ -2165,110 +2892,135 @@ class _ConversationScreenState extends State<ConversationScreen>
           _closeSearch();
         }
       },
-      child: Scaffold(
-        backgroundColor:
-            _theme?.background ??
-            AppSettings.wallpaperColor(_settings.wallpaper),
-        appBar: _selecting
-            ? _selectionBar()
-            : _searching
-            ? _searchBar()
-            : _normalBar(),
-        body: Stack(
-          children: [
-            Column(
+      // The wallpaper sits behind the whole screen at full size, so the
+      // keyboard never squashes it. With a wallpaper, a chat theme only
+      // changes the bubble colours.
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: WallpaperBackground(
+              wallpaper: _settings.wallpaperFor(_convId),
+              fallback: _theme?.background ?? AppSettings.wallpaperColor(0),
+            ),
+          ),
+          Scaffold(
+            backgroundColor: Colors.transparent,
+            appBar: _selecting
+                ? _selectionBar()
+                : _searching
+                ? _searchBar()
+                : _normalBar(),
+            body: Stack(
               children: [
-                _pinnedBar(),
-                if (_private) _privateBar(),
-                if (_ttl > 0) _disappearingBar(),
-                NetworkBanner(convId: _convId),
-                // Voice note from another chat still playing.
-                MiniVoicePlayer(hideForConvId: _convId),
-                Expanded(
-                  child: Stack(
-                    children: [
-                      Positioned.fill(
-                        child: _searching
-                            ? _buildSearchResults()
-                            : _buildList(),
-                      ),
-                      Positioned(
-                        right: 14,
-                        bottom: 14,
-                        child: _JumpToBottomButton(
-                          visible: _showJumpButton && !_searching,
-                          count: _newWhileAway,
-                          onTap: _scrollToBottom,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (_blockedByMe)
-                  Container(
-                    width: double.infinity,
-                    color: AppColors.surface,
-                    padding: EdgeInsets.fromLTRB(
-                      20,
-                      8,
-                      20,
-                      8 + MediaQuery.paddingOf(context).bottom,
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            'You blocked this person.'.tr,
-                            style: TextStyle(color: AppColors.textSecondary),
+                Column(
+                  children: [
+                    _pinnedBar(),
+                    if (_isGroup && _group != null && _isMember)
+                      VoiceRoomBanner(groupId: _convId, groupName: _title),
+                    if (_private) _privateBar(),
+                    if (_ttl > 0) _disappearingBar(),
+                    NetworkBanner(convId: _convId),
+                    // Voice note from another chat still playing.
+                    MiniVoicePlayer(hideForConvId: _convId),
+                    Expanded(
+                      child: Stack(
+                        children: [
+                          Positioned.fill(
+                            child: _searching
+                                ? _buildSearchResults()
+                                : _buildList(),
                           ),
-                        ),
-                        TextButton(
-                          onPressed: () =>
-                              _settings.setBlocked(widget.peerUid!, false),
-                          child: Text('Unblock'.tr),
-                        ),
-                      ],
+                          Positioned(
+                            right: 14,
+                            bottom: 14,
+                            child: _JumpToBottomButton(
+                              visible: _showJumpButton && !_searching,
+                              count: _newWhileAway,
+                              onTap: _scrollToBottom,
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                  )
-                else if (_isGroup &&
-                    _canSend &&
-                    _group != null &&
-                    !_group!.canSend(_me))
-                  _buildNotice('Only admins can send messages'.tr)
-                else if (!_canSend)
-                  _buildNotice(
-                    !_isMember
-                        ? "You can't send messages here because you're no longer in this group."
-                        : '${_peer?.name ?? 'This person'} needs to update Amigos '
-                              'before you can exchange end-to-end encrypted messages.',
-                  )
-                else if (!_searching)
-                  ChatInputBar(
-                    onSendText: _sendText,
-                    onScheduleText: _scheduleText,
-                    onImageTap: _showAttachSheet,
-                    isEnabled: true,
-                    onKeyboardMediaInserted: _handleKeyboardMedia,
-                    onMediaUrlDetected: _handleMediaUrl,
-                    onMicTap: _recordVoice,
-                    onTypingChanged: _isGroup
-                        ? null
-                        : (typing) => _repo.setTyping(_convId, typing),
-                    initialText: _settings.draftFor(_convId),
-                    onDraftChanged: (text) => _settings.setDraft(_convId, text),
-                    enterToSend: _settings.enterToSend,
-                    mentionCandidates: _mentionable,
-                    replyMessage: _replyTo,
-                    replyToName: _replyName,
-                    onCancelReply: () => setState(() {
-                      _replyTo = null;
-                      _replyName = null;
-                    }),
-                  ),
+                    if (_blockedByMe)
+                      Container(
+                        width: double.infinity,
+                        color: AppColors.surface,
+                        padding: EdgeInsets.fromLTRB(
+                          20,
+                          8,
+                          20,
+                          8 + MediaQuery.paddingOf(context).bottom,
+                        ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'You blocked this person.'.tr,
+                                style: TextStyle(
+                                  color: AppColors.textSecondary,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () =>
+                                  FirestoreService().unblock(widget.peerUid!),
+                              child: Text('Unblock'.tr),
+                            ),
+                          ],
+                        ),
+                      )
+                    else if (_isGroup &&
+                        _canSend &&
+                        _group != null &&
+                        !_group!.canSend(_me))
+                      _buildNotice('Only admins can send messages'.tr)
+                    else if (_notFriends && !_blockedByMe)
+                      _buildNotice(
+                        "You're no longer friends with {name}. You can read your chat, but you can't send messages, react or call."
+                            .tr
+                            .replaceAll(
+                              '{name}',
+                              _peer?.name ?? 'this person'.tr,
+                            ),
+                      )
+                    else if (!_canSend)
+                      _buildNotice(
+                        !_isMember
+                            ? "You can't send messages here because you're no longer in this group."
+                            : '${_peer?.name ?? 'This person'} needs to update Amigos '
+                                  'before you can exchange end-to-end encrypted messages.',
+                      )
+                    else if (!_searching)
+                      ChatInputBar(
+                        onSendText: _sendText,
+                        onScheduleText: _scheduleText,
+                        onImageTap: _showAttachSheet,
+                        isEnabled: true,
+                        onKeyboardMediaInserted: _handleKeyboardMedia,
+                        onMediaUrlDetected: _handleMediaUrl,
+                        onMicTap: _recordVoice,
+                        onTypingChanged: _isGroup
+                            ? null
+                            : (typing) => _repo.setTyping(_convId, typing),
+                        initialText: _settings.draftFor(_convId),
+                        onDraftChanged: (text) =>
+                            _settings.setDraft(_convId, text),
+                        enterToSend: _settings.enterToSend,
+                        mentionCandidates: _mentionable,
+                        replyMessage: _replyTo,
+                        replyToName: _replyName,
+                        onCancelReply: () => setState(() {
+                          _replyTo = null;
+                          _replyName = null;
+                        }),
+                      ),
+                  ],
+                ),
               ],
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -2296,6 +3048,22 @@ class _ConversationScreenState extends State<ConversationScreen>
       return const Center(child: CircularProgressIndicator());
     }
     if (_messages.isEmpty) {
+      if (_isSelf) {
+        return EmptyState(
+          icon: Icons.note_alt_outlined,
+          title: 'Message yourself'.tr,
+          message:
+              'Notes, links, photos and files for yourself. They stay on '
+              'this phone and in your chat backup.',
+        );
+      }
+      final events = _events;
+      if (events.isNotEmpty) {
+        return ListView(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          children: _eventRows(events, null),
+        );
+      }
       return EmptyState(
         icon: Icons.lock_outline_rounded,
         title: _isGroup ? 'Start the conversation'.tr : 'Say hello 👋'.tr,
@@ -2307,12 +3075,11 @@ class _ConversationScreenState extends State<ConversationScreen>
 
     final others = _recipients;
 
-    // Settings → font size applies to the conversation text.
-    return MediaQuery(
-      data: MediaQuery.of(
-        context,
-      ).copyWith(textScaler: TextScaler.linear(_settings.fontScale)),
+    final list = MediaQuery(
+      // Text size follows the phone's own setting.
+      data: MediaQuery.of(context),
       child: ListView.builder(
+        key: _listArea,
         controller: _scroll,
         reverse: true,
         padding: const EdgeInsets.symmetric(vertical: 10),
@@ -2363,6 +3130,24 @@ class _ConversationScreenState extends State<ConversationScreen>
           }
           final selected = _selected.contains(m.id);
           final highlighted = _highlightId == m.id;
+          // Member changes since the previous message (none before the
+          // oldest one loaded while older ones are still to come), and,
+          // under the newest message, the ones after it.
+          final ts = m.timestamp.millisecondsSinceEpoch;
+          final before = older == null && _hasMore
+              ? const <GroupEvent>[]
+              : _eventsBetween(older?.timestamp.millisecondsSinceEpoch, ts);
+          final earlierDay = [
+            for (final e in before)
+              if (!_sameDay(e.time, m.timestamp)) e,
+          ];
+          final sameDay = [
+            for (final e in before)
+              if (_sameDay(e.time, m.timestamp)) e,
+          ];
+          final after = index == 0
+              ? _eventsBetween(ts, null)
+              : const <GroupEvent>[];
 
           final bubble = MessageBubble(
             message: m,
@@ -2391,49 +3176,80 @@ class _ConversationScreenState extends State<ConversationScreen>
             myUid: _me,
             myUsername: _myUsername,
             onVote: _canSend ? (choices) => _vote(m, choices) : null,
-            onReactionTap: (emoji) =>
-                _react(m, m.reactions[_me] == emoji ? null : emoji),
+            onChecklist: _canSend ? (action) => _onChecklist(m, action) : null,
+            onOpenAlbum: () => _openAlbum(m),
+            onReactionTap: (_) => _showReactions(m),
             album: album,
             onAlbumTap: _openAlbumPhoto,
             onOpenMedia: _openMedia,
             onOpenViewOnce: () => _openViewOnce(m),
           );
 
-          return _Appear(
+          return _DayProbe(
             key: ValueKey(m.id),
-            animate: _animateIds.contains(m.id),
-            fromRight: isSent,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (newDay) _DateChip(date: m.timestamp),
-                GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onLongPress: () => _toggleSelect(m),
-                  onTap: _selecting ? () => _toggleSelect(m) : null,
-                  child: AnimatedContainer(
-                    key: highlighted ? _jumpKey : null,
-                    duration: const Duration(milliseconds: 220),
-                    color: selected
-                        ? AppColors.primary.withValues(alpha: 0.16)
-                        : highlighted
-                        ? AppColors.primary.withValues(alpha: 0.22)
-                        : Colors.transparent,
-                    child: IgnorePointer(
-                      ignoring: _selecting,
-                      child: _SwipeToReply(
-                        enabled: !_selecting && !m.isDeleted && _canSend,
-                        onReply: () => _startReply(m),
-                        child: bubble,
+            date: m.timestamp,
+            registry: _probes,
+            child: _Appear(
+              animate: _animateIds.contains(m.id),
+              fromRight: isSent,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  ..._eventRows(earlierDay, older?.timestamp),
+                  if (newDay) _DateChip(date: m.timestamp),
+                  for (final e in sameDay) _EventBanner(text: _eventText(e)),
+                  if (m.id == _unreadFromId)
+                    _UnreadBar(key: _unreadKey, count: _unreadAtOpen ?? 0),
+                  GestureDetector(
+                    behavior: HitTestBehavior.translucent,
+                    onLongPress: () => _toggleSelect(m),
+                    onTap: _selecting ? () => _toggleSelect(m) : null,
+                    child: AnimatedContainer(
+                      key: highlighted ? _jumpKey : null,
+                      duration: const Duration(milliseconds: 220),
+                      color: selected
+                          ? AppColors.primary.withValues(alpha: 0.16)
+                          : highlighted
+                          ? AppColors.primary.withValues(alpha: 0.22)
+                          : Colors.transparent,
+                      child: IgnorePointer(
+                        ignoring: _selecting,
+                        child: _SwipeToReply(
+                          enabled: !_selecting && !m.isDeleted && _canSend,
+                          onReply: () => _startReply(m),
+                          child: bubble,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ],
+                  ..._eventRows(after, m.timestamp),
+                ],
+              ),
             ),
           );
         },
       ),
+    );
+
+    return Stack(
+      children: [
+        list,
+        // The day of what is on screen while scrolling, like WhatsApp.
+        Positioned(
+          top: 6,
+          left: 0,
+          right: 0,
+          child: IgnorePointer(
+            child: AnimatedOpacity(
+              opacity: _floatingVisible && _floatingDay != null ? 1 : 0,
+              duration: const Duration(milliseconds: 200),
+              child: _floatingDay == null
+                  ? const SizedBox.shrink()
+                  : _DateChip(date: _floatingDay!, floating: true),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -2542,7 +3358,10 @@ class _ConversationScreenState extends State<ConversationScreen>
                         alignment: Alignment.centerLeft,
                         children: [...previous, ?current],
                       ),
-                      child: _subtitle(),
+                      child: ValueListenableBuilder<bool>(
+                        valueListenable: NetworkBanner.offline,
+                        builder: (_, _, _) => _subtitle(),
+                      ),
                     ),
                   ],
                 ),
@@ -2552,7 +3371,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         ),
       ),
       actions: [
-        if (ready) ...[
+        if (ready && !_isSelf) ...[
           IconButton(
             icon: const Icon(Icons.videocam_rounded),
             tooltip: 'Video call'.tr,
@@ -2572,6 +3391,14 @@ class _ConversationScreenState extends State<ConversationScreen>
                 setState(() => _searching = true);
               case 'media':
                 _openSharedMedia();
+              case 'albums':
+                _showAlbums();
+              case 'voiceroom':
+                openVoiceRoom(context, groupId: _convId, groupName: _title);
+              case 'scheduled':
+                _showScheduled();
+              case 'export':
+                exportChat(context, convId: _convId, title: _title);
               case 'starred':
                 Navigator.push(
                   context,
@@ -2596,6 +3423,8 @@ class _ConversationScreenState extends State<ConversationScreen>
                 _togglePrivate();
               case 'theme':
                 _pickTheme();
+              case 'wallpaper':
+                openWallpaperScreen(context, convId: _convId);
               case 'lock':
                 _toggleChatLock();
               case 'block':
@@ -2614,6 +3443,24 @@ class _ConversationScreenState extends State<ConversationScreen>
                 'Media, links and docs'.tr,
               ),
             ),
+            if (_isGroup && _canSend)
+              PopupMenuItem(
+                value: 'voiceroom',
+                child: _MenuRow(Icons.graphic_eq_rounded, 'Voice room'.tr),
+              ),
+            if (_isGroup)
+              PopupMenuItem(
+                value: 'albums',
+                child: _MenuRow(Icons.photo_album_outlined, 'Shared albums'.tr),
+              ),
+            if (!_isSelf)
+              PopupMenuItem(
+                value: 'scheduled',
+                child: _MenuRow(
+                  Icons.schedule_send_outlined,
+                  'Scheduled messages'.tr,
+                ),
+              ),
             PopupMenuItem(
               value: 'starred',
               child: _MenuRow(
@@ -2625,7 +3472,11 @@ class _ConversationScreenState extends State<ConversationScreen>
               value: 'theme',
               child: _MenuRow(Icons.palette_outlined, 'Chat theme'.tr),
             ),
-            if (!_isGroup || (_group?.isAdmin(_me) ?? false))
+            PopupMenuItem(
+              value: 'wallpaper',
+              child: _MenuRow(Icons.wallpaper_rounded, 'Wallpaper'.tr),
+            ),
+            if (!_isSelf && (!_isGroup || (_group?.isAdmin(_me) ?? false)))
               PopupMenuItem(
                 value: 'private',
                 child: _MenuRow(
@@ -2633,7 +3484,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                   _private ? 'Turn off private mode'.tr : 'Private mode'.tr,
                 ),
               ),
-            if (!_isGroup)
+            if (!_isGroup && !_isSelf)
               PopupMenuItem(
                 value: 'verify',
                 child: _MenuRow(
@@ -2641,17 +3492,18 @@ class _ConversationScreenState extends State<ConversationScreen>
                   'Verify encryption'.tr,
                 ),
               ),
-            PopupMenuItem(
-              value: 'mute',
-              child: _MenuRow(
-                _settings.muted.contains(_convId)
-                    ? Icons.notifications_active_outlined
-                    : Icons.notifications_off_outlined,
-                _settings.muted.contains(_convId)
-                    ? 'Unmute notifications'.tr
-                    : 'Mute notifications'.tr,
+            if (!_isSelf)
+              PopupMenuItem(
+                value: 'mute',
+                child: _MenuRow(
+                  _settings.muted.contains(_convId)
+                      ? Icons.notifications_active_outlined
+                      : Icons.notifications_off_outlined,
+                  _settings.muted.contains(_convId)
+                      ? 'Unmute notifications'.tr
+                      : 'Mute notifications'.tr,
+                ),
               ),
-            ),
             PopupMenuItem(
               value: 'lock',
               child: _MenuRow(
@@ -2663,14 +3515,19 @@ class _ConversationScreenState extends State<ConversationScreen>
                     : 'Lock chat'.tr,
               ),
             ),
-            PopupMenuItem(
-              value: 'timer',
-              child: _MenuRow(
-                Icons.timer_outlined,
-                _ttl > 0
-                    ? 'Disappearing: ${_ttlLabel(_ttl)}'
-                    : 'Disappearing messages'.tr,
+            if (!_isSelf)
+              PopupMenuItem(
+                value: 'timer',
+                child: _MenuRow(
+                  Icons.timer_outlined,
+                  _ttl > 0
+                      ? 'Disappearing: ${_ttlLabel(_ttl)}'
+                      : 'Disappearing messages'.tr,
+                ),
               ),
+            PopupMenuItem(
+              value: 'export',
+              child: _MenuRow(Icons.ios_share_rounded, 'Export chat'.tr),
             ),
             PopupMenuItem(
               value: 'clear',
@@ -2679,7 +3536,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                 'Clear chat'.tr,
               ),
             ),
-            if (!_isGroup)
+            if (!_isGroup && !_isSelf)
               PopupMenuItem(
                 value: 'block',
                 child: _MenuRow(
@@ -2698,14 +3555,35 @@ class _ConversationScreenState extends State<ConversationScreen>
     if (_isGroup) {
       final group = _group;
       return Text(
-        group == null ? '' : '${group.members.length} members',
+        group == null
+            ? ''
+            : group.members.length == 1
+            ? '1 member'
+            : '${group.members.length} members',
         key: const ValueKey('members'),
+        style: style,
+      );
+    }
+    if (_isSelf) {
+      return Text(
+        'Notes only you can see'.tr,
+        key: const ValueKey('self'),
         style: style,
       );
     }
     final peer = _peer;
     if (peer == null) {
       return Text('', key: const ValueKey('none'), style: style);
+    }
+    // No network here: whatever presence we last heard is stale.
+    if (NetworkBanner.offline.value) {
+      return Text(
+        'Waiting for network…'.tr,
+        key: const ValueKey('no-network'),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: style,
+      );
     }
     if (_peerTyping && peer.online) {
       return Row(
@@ -2795,7 +3673,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         fontSize: 20,
         fontWeight: FontWeight.w700,
       ),
-      systemOverlayStyle: SystemUiOverlayStyle.light,
+      systemOverlayStyle: SystemBars.light,
       leading: IconButton(
         icon: const Icon(Icons.close_rounded),
         onPressed: _clearSelection,
@@ -2811,31 +3689,50 @@ class _ConversationScreenState extends State<ConversationScreen>
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
                 child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: [
-                    for (final emoji in _quickReactions)
-                      PressableScale(
-                        pressedScale: 0.8,
-                        onTap: () {
-                          _react(
-                            single,
-                            single.reactions[_me] == emoji ? null : emoji,
-                          );
-                          _clearSelection();
-                        },
-                        child: Container(
-                          width: 44,
-                          height: 44,
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(
-                            color: single.reactions[_me] == emoji
-                                ? Colors.white.withValues(alpha: 0.3)
-                                : Colors.white.withValues(alpha: 0.12),
-                            shape: BoxShape.circle,
-                          ),
-                          child: Text(
-                            emoji,
-                            style: const TextStyle(fontSize: 22),
+                    for (final emoji in [..._quickReactions, '+'])
+                      Expanded(
+                        child: Center(
+                          child: PressableScale(
+                            pressedScale: 0.8,
+                            onTap: () {
+                              if (emoji == '+') {
+                                _reactWithAny(single);
+                                return;
+                              }
+                              _react(
+                                single,
+                                single.reactions[_me] == emoji ? null : emoji,
+                              );
+                              _clearSelection();
+                            },
+                            child: Container(
+                              width: 40,
+                              height: 40,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color:
+                                    single.reactions[_me] == emoji ||
+                                        (emoji == '+' &&
+                                            single.reactions[_me] != null &&
+                                            !_quickReactions.contains(
+                                              single.reactions[_me],
+                                            ))
+                                    ? Colors.white.withValues(alpha: 0.3)
+                                    : Colors.white.withValues(alpha: 0.12),
+                                shape: BoxShape.circle,
+                              ),
+                              child: emoji == '+'
+                                  ? const Icon(
+                                      Icons.add_rounded,
+                                      color: Colors.white,
+                                      size: 24,
+                                    )
+                                  : Text(
+                                      emoji,
+                                      style: const TextStyle(fontSize: 20),
+                                    ),
+                            ),
                           ),
                         ),
                       ),
@@ -2877,6 +3774,16 @@ class _ConversationScreenState extends State<ConversationScreen>
             icon: const Icon(Icons.edit_outlined),
             tooltip: 'Edit'.tr,
             onPressed: () => _editMessage(single),
+          ),
+        if (single != null && !anyDeleted)
+          IconButton(
+            icon: Icon(
+              ReminderService.instance.of(single.id) != null
+                  ? Icons.alarm_on_rounded
+                  : Icons.alarm_add_rounded,
+            ),
+            tooltip: 'Remind me'.tr,
+            onPressed: () => _remindMe(single),
           ),
         if (single != null && single.senderId == _me && !anyDeleted)
           IconButton(
@@ -2979,9 +3886,39 @@ class _MenuRow extends StatelessWidget {
   }
 }
 
+/// "Asha left", "You removed Ravi": a member-list change in a group.
+class _EventBanner extends StatelessWidget {
+  final String text;
+  const _EventBanner({required this.text});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 40, vertical: 4),
+      child: Center(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            color: AppColors.surface.withValues(alpha: 0.9),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Text(
+            text,
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 12.5, color: AppColors.textSecondary),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _DateChip extends StatelessWidget {
   final DateTime date;
-  const _DateChip({required this.date});
+
+  /// The pill over the top of the list while scrolling (a little shadow).
+  final bool floating;
+  const _DateChip({required this.date, this.floating = false});
 
   String get _label {
     final now = DateTime.now();
@@ -3004,8 +3941,17 @@ class _DateChip extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
           decoration: BoxDecoration(
-            color: AppColors.surface.withValues(alpha: 0.9),
+            color: AppColors.surface.withValues(alpha: floating ? 0.97 : 0.9),
             borderRadius: BorderRadius.circular(12),
+            boxShadow: floating
+                ? [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.12),
+                      blurRadius: 6,
+                      offset: const Offset(0, 2),
+                    ),
+                  ]
+                : null,
           ),
           child: Text(
             _label,
@@ -3021,6 +3967,68 @@ class _DateChip extends StatelessWidget {
   }
 }
 
+/// "3 unread messages": above the oldest message that was unread when the
+/// chat was opened.
+class _UnreadBar extends StatelessWidget {
+  final int count;
+  const _UnreadBar({super.key, required this.count});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.symmetric(vertical: 8),
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      color: AppColors.surface.withValues(alpha: 0.75),
+      alignment: Alignment.center,
+      child: Text(
+        count == 1
+            ? '1 unread message'.tr
+            : '{n} unread messages'.tr.replaceAll('{n}', '$count'),
+        style: TextStyle(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w700,
+          color: AppColors.primary,
+        ),
+      ),
+    );
+  }
+}
+
+/// Lets the chat know which rows are on screen (for the floating date).
+class _DayProbe extends StatefulWidget {
+  final DateTime date;
+  final Set<_DayProbeState> registry;
+  final Widget child;
+
+  const _DayProbe({
+    super.key,
+    required this.date,
+    required this.registry,
+    required this.child,
+  });
+
+  @override
+  State<_DayProbe> createState() => _DayProbeState();
+}
+
+class _DayProbeState extends State<_DayProbe> {
+  @override
+  void initState() {
+    super.initState();
+    widget.registry.add(this);
+  }
+
+  @override
+  void dispose() {
+    widget.registry.remove(this);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
 /// Plays a short entrance for messages that arrive while the chat is open.
 /// Messages loaded from history render immediately (no animation cost).
 class _Appear extends StatefulWidget {
@@ -3029,7 +4037,6 @@ class _Appear extends StatefulWidget {
   final bool fromRight;
 
   const _Appear({
-    super.key,
     required this.child,
     required this.animate,
     required this.fromRight,
@@ -3352,6 +4359,128 @@ class _PollComposerState extends State<_PollComposer> {
                     })
                   : null,
               child: Text('Send poll'.tr),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// "Checklist": a title and items that anyone in the chat can tick off.
+class _ChecklistComposer extends StatefulWidget {
+  const _ChecklistComposer();
+
+  @override
+  State<_ChecklistComposer> createState() => _ChecklistComposerState();
+}
+
+class _ChecklistComposerState extends State<_ChecklistComposer> {
+  static const int _maxItems = 30;
+
+  final TextEditingController _title = TextEditingController();
+  final List<TextEditingController> _items = [TextEditingController()];
+
+  @override
+  void dispose() {
+    _title.dispose();
+    for (final c in _items) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  List<String> get _filled => [
+    for (final c in _items)
+      if (c.text.trim().isNotEmpty) c.text.trim(),
+  ];
+
+  bool get _valid => _title.text.trim().isNotEmpty && _filled.isNotEmpty;
+
+  void _onItemChanged() {
+    // Typing in the last box adds the next one.
+    if (_items.last.text.trim().isNotEmpty && _items.length < _maxItems) {
+      _items.add(TextEditingController());
+    }
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        20,
+        0,
+        20,
+        16 + MediaQuery.viewInsetsOf(context).bottom,
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'New checklist'.tr,
+              style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w800),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Everyone in this chat can tick items and add more.'.tr,
+              style: TextStyle(color: AppColors.textSecondary),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _title,
+              autofocus: true,
+              textCapitalization: TextCapitalization.sentences,
+              maxLength: 100,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                hintText: 'Title, like "Shopping"'.tr,
+                counterText: '',
+              ),
+            ),
+            const SizedBox(height: 14),
+            for (var i = 0; i < _items.length; i++)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: TextField(
+                  controller: _items[i],
+                  textCapitalization: TextCapitalization.sentences,
+                  maxLength: 200,
+                  onChanged: (_) => _onItemChanged(),
+                  decoration: InputDecoration(
+                    hintText: '${'Item'.tr} ${i + 1}',
+                    counterText: '',
+                    isDense: true,
+                    prefixIcon: const Icon(
+                      Icons.radio_button_unchecked_rounded,
+                      size: 18,
+                    ),
+                  ),
+                ),
+              ),
+            const SizedBox(height: 6),
+            ElevatedButton(
+              onPressed: _valid
+                  ? () {
+                      final now = DateTime.now().microsecondsSinceEpoch;
+                      final items = [
+                        for (var i = 0; i < _filled.length; i++)
+                          {'k': '${now.toRadixString(36)}$i', 't': _filled[i]},
+                      ];
+                      Navigator.pop(context, {
+                        'q': _title.text.trim(),
+                        'cl': true,
+                        'it': items,
+                        'done': <String, String>{},
+                        // What older apps show (as poll options).
+                        'o': _filled,
+                        'm': true,
+                      });
+                    }
+                  : null,
+              child: Text('Send checklist'.tr),
             ),
           ],
         ),

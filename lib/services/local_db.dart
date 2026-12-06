@@ -271,6 +271,31 @@ class LocalDb {
     return rows.map(MessageModel.fromRow).toList();
   }
 
+  /// Messages of [convId] whose details contain [fragment] (an exact piece
+  /// of their JSON, like `"kind":"galbum"`), newest first.
+  Future<List<MessageModel>> withExtra(
+    String convId,
+    String fragment, {
+    List<String> types = const [],
+  }) async {
+    // "!" escapes LIKE's wildcards (ids contain "_").
+    final escaped = fragment
+        .replaceAll('!', '!!')
+        .replaceAll('%', '!%')
+        .replaceAll('_', '!_');
+    final typeFilter = types.isEmpty
+        ? ''
+        : ' AND type IN (${List.filled(types.length, '?').join(',')})';
+    final rows = await _d.query(
+      'messages',
+      where:
+          "conv_id = ? AND deleted = 0 AND extra LIKE ? ESCAPE '!'$typeFilter",
+      whereArgs: [convId, '%$escaped%', ...types],
+      orderBy: 'ts DESC',
+    );
+    return rows.map(MessageModel.fromRow).toList();
+  }
+
   /// Text messages containing a link, newest first.
   Future<List<MessageModel>> withLinks(String convId) async {
     final rows = await _d.query(
@@ -300,6 +325,35 @@ class LocalDb {
       'messages',
       where: 'status = 0 AND sender_id = ?',
       whereArgs: [myUid],
+      orderBy: 'ts ASC',
+    );
+    return rows.map(MessageModel.fromRow).toList();
+  }
+
+  /// My messages that failed to send, since [sinceMs], oldest first.
+  Future<List<MessageModel>> failedOutgoing(String myUid, int sinceMs) async {
+    final rows = await _d.query(
+      'messages',
+      where: 'status = -1 AND sender_id = ? AND deleted = 0 AND ts > ?',
+      whereArgs: [myUid, sinceMs],
+      orderBy: 'ts ASC',
+      limit: 200,
+    );
+    return rows.map(MessageModel.fromRow).toList();
+  }
+
+  /// My messages dated after [ms] (scheduled ones wait in the future).
+  Future<List<MessageModel>> outgoingAfter(
+    String myUid,
+    int ms, {
+    String? convId,
+  }) async {
+    final rows = await _d.query(
+      'messages',
+      where:
+          'sender_id = ? AND deleted = 0 AND ts > ?'
+          '${convId == null ? '' : ' AND conv_id = ?'}',
+      whereArgs: [myUid, ms, ?convId],
       orderBy: 'ts ASC',
     );
     return rows.map(MessageModel.fromRow).toList();
@@ -514,6 +568,36 @@ class LocalDb {
       _d.query('calls', orderBy: 'ts DESC', limit: limit);
 
   Future<void> clearCallHistory() => _d.delete('calls');
+
+  /// Every call, for backups.
+  Future<List<Map<String, Object?>>> exportCalls() =>
+      _d.query('calls', orderBy: 'ts ASC');
+
+  /// Calls from a backup; ones already on this phone are kept as they are.
+  Future<void> importCalls(Iterable<Map<String, Object?>> rows) async {
+    const columns = {
+      'id',
+      'peer',
+      'group_id',
+      'is_group',
+      'type',
+      'direction',
+      'status',
+      'ts',
+      'duration',
+    };
+    await _d.transaction((txn) async {
+      final batch = txn.batch();
+      for (final row in rows) {
+        if (row['id'] is! String) continue;
+        batch.insert('calls', {
+          for (final e in row.entries)
+            if (columns.contains(e.key)) e.key: e.value,
+        }, conflictAlgorithm: ConflictAlgorithm.ignore);
+      }
+      await batch.commit(continueOnError: true, noResult: true);
+    });
+  }
 
   // ── Encryption sessions ────────────────────────────────────────────────────
 

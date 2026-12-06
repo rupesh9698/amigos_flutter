@@ -1,9 +1,10 @@
+import '../../services/secure_media.dart';
 import 'dart:io';
 
-import 'package:image_cropper/image_cropper.dart';
+import '../../screens/shared/image_crop_screen.dart';
+import '../../screens/shared/video_editor_screen.dart';
 import 'package:amigos/l10n/l10n.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:uuid/uuid.dart';
@@ -16,12 +17,21 @@ import '../../services/storage_service.dart';
 import '../../services/story_service.dart';
 import '../../services/telemetry.dart';
 import 'friend_picker_screen.dart';
+import 'story_music.dart';
 
 /// Creates a story: a photo, a video or text on a colour, with a caption,
 /// stickers (poll, question, location, mention), who sees it (all friends or
 /// close friends) and whether it stays on the profile after 24 hours.
 class AddPostScreen extends StatefulWidget {
-  const AddPostScreen({super.key});
+  /// A photo or video to start with (shared from another app).
+  final File? initialFile;
+  final bool initialIsVideo;
+
+  const AddPostScreen({
+    super.key,
+    this.initialFile,
+    this.initialIsVideo = false,
+  });
 
   @override
   State<AddPostScreen> createState() => _AddPostScreenState();
@@ -43,10 +53,31 @@ class _AddPostScreenState extends State<AddPostScreen> {
   bool _close = false;
   final List<StorySticker> _stickers = [];
 
+  /// Music for a photo or text story (videos keep their own sound).
+  StoryMusic? _music;
+
   bool _busy = false;
   double _progress = -1;
 
   bool get _isText => _file == null;
+
+  /// False while the start screen (gallery / camera / video / text) shows.
+  bool _chosen = false;
+
+  /// Stories keep videos short.
+  static const Duration _maxVideo = Duration(seconds: 60);
+
+  @override
+  void initState() {
+    super.initState();
+    final f = widget.initialFile;
+    if (f != null) {
+      _chosen = true;
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _useFile(f, widget.initialIsVideo),
+      );
+    }
+  }
 
   @override
   void dispose() {
@@ -58,21 +89,68 @@ class _AddPostScreenState extends State<AddPostScreen> {
 
   // ── Media ──────────────────────────────────────────────────────────────────
 
+  /// Gallery: a photo or a video, whichever the user taps.
+  Future<void> _pickFromGallery() async {
+    try {
+      final picked = await _picker.pickMedia(
+        maxWidth: 1920,
+        maxHeight: 1920,
+        imageQuality: 88,
+      );
+      if (picked == null || !mounted) return;
+      final mime = picked.mimeType ?? '';
+      final ext = picked.path.split('.').last.toLowerCase();
+      final video =
+          mime.startsWith('video/') ||
+          const [
+            'mp4',
+            'mov',
+            '3gp',
+            'mkv',
+            'webm',
+            'avi',
+            'm4v',
+          ].contains(ext);
+      await _accept(File(picked.path), video);
+    } catch (_) {
+      _snack('Could not open that file.'.tr);
+    }
+  }
+
   Future<void> _pick({required bool video, required ImageSource source}) async {
     try {
       final picked = video
-          ? await _picker.pickVideo(
-              source: source,
-              maxDuration: const Duration(minutes: 1),
-            )
+          ? await _picker.pickVideo(source: source, maxDuration: _maxVideo)
           : await _picker.pickImage(
               source: source,
               maxWidth: 1920,
               maxHeight: 1920,
               imageQuality: 88,
             );
-      if (picked == null) return;
-      final file = File(picked.path);
+      if (picked == null || !mounted) return;
+      await _accept(File(picked.path), video);
+    } catch (_) {
+      _snack('Could not open that file.'.tr);
+    }
+  }
+
+  /// A picked video goes through the editor first (trim to a minute, crop,
+  /// rotate, mute); a photo is shown straight away.
+  Future<void> _accept(File file, bool video) async {
+    if (video) {
+      final edited = await editVideo(
+        context,
+        path: file.path,
+        maxDuration: _maxVideo,
+      );
+      if (edited == null || !mounted) return;
+      file = edited;
+    }
+    await _useFile(file, video);
+  }
+
+  Future<void> _useFile(File file, bool video) async {
+    try {
       await _video?.dispose();
       _video = null;
       if (video) {
@@ -82,107 +160,69 @@ class _AddPostScreenState extends State<AddPostScreen> {
         await controller.play();
         _video = controller;
       }
+      if (!mounted) return;
       setState(() {
         _file = file;
         _isVideo = video;
+        _chosen = true;
       });
     } catch (_) {
       _snack('Could not open that file.'.tr);
     }
   }
 
-  /// Crop and rotate the story photo.
-  Future<void> _editPhoto() async {
+  /// Crop / rotate the photo, or trim / crop the video.
+  Future<void> _editMedia() async {
     final file = _file;
-    if (file == null || _isVideo) return;
-    try {
-      final edited = await ImageCropper().cropImage(
-        sourcePath: file.path,
-        uiSettings: [
-          AndroidUiSettings(
-            toolbarTitle: 'Crop & rotate'.tr,
-            toolbarColor: Colors.black,
-            toolbarWidgetColor: Colors.white,
-            statusBarLight: false,
-            backgroundColor: Colors.black,
-            activeControlsWidgetColor: AppColors.primary,
-            lockAspectRatio: false,
-            aspectRatioPresets: const [
-              CropAspectRatioPreset.original,
-              CropAspectRatioPreset.ratio16x9,
-              CropAspectRatioPreset.ratio4x3,
-              CropAspectRatioPreset.square,
-            ],
-          ),
-          IOSUiSettings(title: 'Crop & rotate'.tr),
-        ],
-      );
-      if (edited == null || !mounted) return;
-      setState(() => _file = File(edited.path));
-    } catch (_) {
-      _snack('Could not edit the photo.'.tr);
+    if (file == null) return;
+    if (!_isVideo) {
+      try {
+        final edited = await cropImage(
+          context,
+          path: file.path,
+          title: 'Crop & rotate'.tr,
+        );
+        if (edited == null || !mounted) return;
+        setState(() => _file = File(edited.path));
+      } catch (_) {
+        _snack('Could not edit the photo.'.tr);
+      }
+      return;
     }
+    await _video?.pause();
+    if (!mounted) return;
+    final edited = await editVideo(
+      context,
+      path: file.path,
+      maxDuration: _maxVideo,
+    );
+    if (!mounted) return;
+    if (edited == null || edited.path == file.path) {
+      await _video?.play();
+      return;
+    }
+    await _useFile(edited, true);
   }
 
-  void _backToText() async {
+  /// Back to the start screen to pick something else.
+  Future<void> _startOver() async {
     await _video?.dispose();
+    if (!mounted) return;
     setState(() {
       _video = null;
       _file = null;
       _isVideo = false;
+      _chosen = false;
+      _music = null;
     });
   }
 
-  void _mediaSheet() {
-    showModalBottomSheet(
-      context: context,
-      showDragHandle: true,
-      builder: (sheet) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final o in [
-              (
-                Icons.photo_camera_rounded,
-                'Take a photo'.tr,
-                false,
-                ImageSource.camera,
-              ),
-              (
-                Icons.videocam_rounded,
-                'Record a video'.tr,
-                true,
-                ImageSource.camera,
-              ),
-              (
-                Icons.photo_library_rounded,
-                'Photo from gallery'.tr,
-                false,
-                ImageSource.gallery,
-              ),
-              (
-                Icons.video_library_rounded,
-                'Video from gallery'.tr,
-                true,
-                ImageSource.gallery,
-              ),
-            ])
-              ListTile(
-                leading: CircleAvatar(
-                  backgroundColor: AppColors.primary.withValues(alpha: 0.12),
-                  child: Icon(o.$1, color: AppColors.primary),
-                ),
-                title: Text(o.$2),
-                onTap: () {
-                  Navigator.pop(sheet);
-                  _pick(video: o.$3, source: o.$4);
-                },
-              ),
-            const SizedBox(height: 8),
-          ],
-        ),
-      ),
-    );
+  // ── Music ──────────────────────────────────────────────────────────────────
+
+  /// A song from the phone, and which 15 seconds of it play.
+  Future<void> _pickMusic() async {
+    final picked = await StoryMusic.pick(context, current: _music);
+    if (picked != null && mounted) setState(() => _music = picked);
   }
 
   // ── Stickers ───────────────────────────────────────────────────────────────
@@ -355,38 +395,56 @@ class _AddPostScreenState extends State<AddPostScreen> {
       var mediaUrl = '';
       String? thumbnailUrl;
       final file = _file;
+      // Photos and videos are encrypted before they leave the phone; the
+      // key is stored with the story (see SecureMedia).
+      final id = const Uuid().v4();
+      void progress(double p) {
+        if (mounted) setState(() => _progress = p);
+      }
+
       if (file != null && _isVideo) {
-        thumbnailUrl = await StorageService().generateVideoThumbnail(
-          videoPath: file.path,
-          folder: 'story_images',
-          chatId: uid,
-        );
-        mediaUrl = await StorageService().uploadChatVideo(
-          videoFile: file,
-          folder: 'story_images',
-          chatId: uid,
-          onProgress: (p) {
-            if (mounted) setState(() => _progress = p);
-          },
+        final storage = StorageService();
+        final cover = await storage.videoThumbnailBytes(file.path);
+        if (cover != null) {
+          thumbnailUrl = await SecureMedia.upload(
+            cover,
+            'story_images/$uid/${id}_t.enc',
+          );
+        }
+        final small = await storage.compressVideoForChat(file);
+        mediaUrl = await SecureMedia.uploadFile(
+          small,
+          'story_images/$uid/$id.enc',
+          onProgress: progress,
         );
       } else if (file != null) {
-        final ref = FirebaseStorage.instance.ref(
-          'story_images/$uid/${const Uuid().v4()}.jpg',
+        // Same size as chat photos: the original from the gallery can be
+        // many MB, slow to upload and for every friend to download.
+        final small = await StorageService().compressImageForChat(file);
+        mediaUrl = await SecureMedia.uploadFile(
+          small,
+          'story_images/$uid/$id.enc',
+          onProgress: progress,
         );
-        final task = ref.putFile(
-          file,
-          SettableMetadata(contentType: 'image/jpeg'),
+      }
+
+      var music = '';
+      final chosenMusic = _isVideo ? null : _music;
+      if (chosenMusic != null) {
+        final clip = await chosenMusic.cut();
+        if (clip == null) throw StateError('music clip failed');
+        music = await SecureMedia.uploadFile(
+          clip,
+          'story_images/$uid/${id}_m.enc',
         );
-        task.snapshotEvents.listen((s) {
-          if (s.totalBytes > 0 && mounted) {
-            setState(() => _progress = s.bytesTransferred / s.totalBytes);
-          }
-        }, onError: (_) {});
-        await task;
-        mediaUrl = await ref.getDownloadURL();
+        try {
+          await clip.delete();
+        } catch (_) {}
       }
 
       await StoryService.instance.create(
+        music: music,
+        musicName: chosenMusic?.name ?? '',
         mediaUrl: mediaUrl,
         description: _isText ? '' : _caption.text,
         isVideo: _isVideo,
@@ -487,8 +545,133 @@ class _AddPostScreenState extends State<AddPostScreen> {
     ),
   );
 
+  /// First screen: four big, labelled choices instead of a text story with
+  /// the photo button hidden in a corner.
+  Widget _startView() {
+    Widget tile(
+      IconData icon,
+      String title,
+      String subtitle,
+      Gradient gradient,
+      VoidCallback onTap,
+    ) => Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(22),
+        child: Ink(
+          decoration: BoxDecoration(
+            gradient: gradient,
+            borderRadius: BorderRadius.circular(22),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(icon, color: Colors.white, size: 34),
+                const Spacer(),
+                Text(
+                  title,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  style: const TextStyle(color: Colors.white70, fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    LinearGradient g(int a, int b) => LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: [Color(a), Color(b)],
+    );
+    // Follows the app theme (the editor itself stays dark, like a camera).
+    final onSurface = Theme.of(context).colorScheme.onSurface;
+    return Scaffold(
+      body: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(8, 4, 16, 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  IconButton(
+                    icon: Icon(Icons.close_rounded, color: onSurface),
+                    onPressed: () => Navigator.maybePop(context),
+                  ),
+                  Text(
+                    'Create story'.tr,
+                    style: TextStyle(
+                      color: onSurface,
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 8),
+                  child: GridView.count(
+                    crossAxisCount: 2,
+                    mainAxisSpacing: 14,
+                    crossAxisSpacing: 14,
+                    childAspectRatio: 0.95,
+                    children: [
+                      tile(
+                        Icons.photo_library_rounded,
+                        'Gallery'.tr,
+                        'Photo or video'.tr,
+                        g(0xFF7B73FF, 0xFF5A52E0),
+                        _pickFromGallery,
+                      ),
+                      tile(
+                        Icons.photo_camera_rounded,
+                        'Camera'.tr,
+                        'Take a photo'.tr,
+                        g(0xFF2F9BE8, 0xFF1C6FD1),
+                        () => _pick(video: false, source: ImageSource.camera),
+                      ),
+                      tile(
+                        Icons.videocam_rounded,
+                        'Video'.tr,
+                        'Record a video'.tr,
+                        g(0xFFFF7AA2, 0xFFE0457A),
+                        () => _pick(video: true, source: ImageSource.camera),
+                      ),
+                      tile(
+                        Icons.text_fields_rounded,
+                        'Text'.tr,
+                        'Words on a colour'.tr,
+                        g(0xFFFF9A4D, 0xFFF0603C),
+                        () => setState(() => _chosen = true),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (!_chosen) return _startView();
     final top = MediaQuery.paddingOf(context).top;
     return Scaffold(
       backgroundColor: Colors.black,
@@ -531,32 +714,54 @@ class _AddPostScreenState extends State<AddPostScreen> {
                             () => _font = (_font + 1) % PostModel.fontCount,
                           ),
                         ),
-                      ] else ...[
-                        if (!_isVideo)
-                          _roundButton(
-                            Icons.crop_rotate_rounded,
-                            'Crop & rotate'.tr,
-                            _editPhoto,
-                          ),
+                      ] else
                         _roundButton(
-                          Icons.text_format_rounded,
-                          'Text story'.tr,
-                          _backToText,
+                          _isVideo
+                              ? Icons.content_cut_rounded
+                              : Icons.crop_rotate_rounded,
+                          _isVideo ? 'Edit video'.tr : 'Crop & rotate'.tr,
+                          _editMedia,
                         ),
-                      ],
+                      if (!_isVideo)
+                        _roundButton(
+                          Icons.music_note_rounded,
+                          'Music'.tr,
+                          _pickMusic,
+                        ),
                       _roundButton(
                         Icons.add_reaction_outlined,
                         'Stickers'.tr,
                         _stickerSheet,
                       ),
                       _roundButton(
-                        Icons.photo_library_outlined,
-                        'Photo or video'.tr,
-                        _mediaSheet,
+                        Icons.swap_horiz_rounded,
+                        'Change'.tr,
+                        _startOver,
                       ),
                     ],
                   ),
                 ),
+                // The song chosen.
+                if (_music != null && !_isVideo)
+                  Positioned(
+                    top: top + 62,
+                    left: 0,
+                    right: 0,
+                    child: Center(
+                      child: InputChip(
+                        avatar: const Icon(Icons.music_note_rounded, size: 18),
+                        label: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 220),
+                          child: Text(
+                            _music!.name,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        onPressed: _pickMusic,
+                        onDeleted: () => setState(() => _music = null),
+                      ),
+                    ),
+                  ),
                 // Stickers added so far.
                 if (_stickers.isNotEmpty)
                   Positioned(

@@ -5,7 +5,9 @@ import 'package:amigos/l10n/l10n.dart';
 import 'package:app_links/app_links.dart';
 import 'package:flutter/material.dart';
 
+import '../config/app_routes.dart';
 import '../screens/group/join_group_screen.dart';
+import '../screens/post/user_stories_screen.dart';
 import 'notification_service.dart';
 
 /// Links that open Amigos:
@@ -103,6 +105,15 @@ class DeepLinks {
           'Opening call…'.tr,
           Icons.call_rounded,
           () async => onCallLink?.call(value),
+        );
+        return true;
+      // From the home-screen widgets.
+      case 'chat':
+        await nav?.pushNamed(AppRoutes.chat, arguments: {'otherUid': value});
+        return true;
+      case 'story':
+        await nav?.push(
+          MaterialPageRoute(builder: (_) => UserStoriesScreen(uid: value)),
         );
         return true;
       case 'u':

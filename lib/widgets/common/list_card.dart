@@ -21,10 +21,25 @@ class ListCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: selected ? AppColors.surfaceTint : AppColors.surface,
         borderRadius: BorderRadius.circular(radius),
+        // A hairline edge and a faint lift: cards read as cards on the
+        // soft page colour without heavy shadows.
         border: Border.all(
-          color: selected ? AppColors.primary : Colors.transparent,
-          width: 1.2,
+          color: selected
+              ? AppColors.primary
+              : (AppColors.dark
+                    ? Colors.white.withValues(alpha: 0.04)
+                    : const Color(0xFFE9E9F1)),
+          width: selected ? 1.2 : 1,
         ),
+        boxShadow: AppColors.dark || selected
+            ? null
+            : const [
+                BoxShadow(
+                  color: Color(0x0A14161E),
+                  blurRadius: 10,
+                  offset: Offset(0, 3),
+                ),
+              ],
       ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(radius),

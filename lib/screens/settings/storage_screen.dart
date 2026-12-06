@@ -33,11 +33,11 @@ extension on _Kind {
   };
 
   Color get color => switch (this) {
-    _Kind.photos => const Color(0xFF6C63FF),
-    _Kind.videos => const Color(0xFFFF6B8B),
-    _Kind.voice => const Color(0xFF22B07D),
-    _Kind.documents => const Color(0xFFFFA63D),
-    _Kind.stickers => const Color(0xFF2FA4E7),
+    _Kind.photos => AppColors.primary,
+    _Kind.videos => AppColors.primaryDark,
+    _Kind.voice => AppColors.primaryLight,
+    _Kind.documents => const Color(0xFF8E90A3),
+    _Kind.stickers => const Color(0xFFC3C4D6),
   };
 
   bool get visual =>

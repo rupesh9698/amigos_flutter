@@ -116,4 +116,91 @@ class AmigosNative {
       return null;
     }
   }
+
+  /// Trims / crops / rotates / mutes the video at [input] into [output]
+  /// (H.264 MP4). [crop] is left, top, right, bottom as fractions (0..1) of
+  /// the upright picture before rotating; [rotate] is 0, 90, 180 or 270
+  /// degrees clockwise. Returns [output], or throws on failure.
+  static Future<String> editVideo({
+    required String input,
+    required String output,
+    int startMs = 0,
+    int endMs = -1,
+    int rotate = 0,
+    List<double> crop = const [0, 0, 1, 1],
+    bool mute = false,
+  }) async {
+    if (!Platform.isAndroid) throw UnsupportedError('Android only');
+    final r = await _channel.invokeMethod<String>('editVideo', {
+      'input': input,
+      'output': output,
+      'startMs': startMs,
+      'endMs': endMs,
+      'rotate': rotate,
+      'left': crop[0],
+      'top': crop[1],
+      'right': crop[2],
+      'bottom': crop[3],
+      'mute': mute,
+    });
+    if (r == null) throw StateError('Video export failed');
+    return r;
+  }
+
+  /// Size as shown, length and a strip of [count] small JPEG frames of a
+  /// video, for the trim bar of the video editor.
+  static Future<VideoInfo?> videoFrames(
+    String path, {
+    int count = 8,
+    int height = 96,
+  }) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final m = await _channel.invokeMapMethod<String, dynamic>(
+        'videoFrames',
+        {'path': path, 'count': count, 'height': height},
+      );
+      if (m == null) return null;
+      return VideoInfo(
+        duration: Duration(milliseconds: (m['durationMs'] as num?)?.toInt() ?? 0),
+        width: (m['width'] as num?)?.toInt() ?? 0,
+        height: (m['height'] as num?)?.toInt() ?? 0,
+        frames: [
+          for (final f in (m['frames'] as List? ?? const []))
+            if (f is Uint8List) f,
+        ],
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// What another app shared to Amigos and is waiting to be sent, as JSON
+  /// (`files`: [{path, name, mime}], `text`, `subject`), or null. Taking it
+  /// removes it.
+  static Future<String?> takeShare() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<String>('takeShare');
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// Facts about a video from [AmigosNative.videoFrames].
+class VideoInfo {
+  final Duration duration;
+
+  /// As shown on screen (after the file's rotation).
+  final int width;
+  final int height;
+  final List<Uint8List> frames;
+
+  const VideoInfo({
+    required this.duration,
+    required this.width,
+    required this.height,
+    required this.frames,
+  });
 }

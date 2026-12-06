@@ -16,6 +16,25 @@ service cloud.firestore {
       return isLoggedIn() && request.auth.uid in chatId.split('_');
     }
 
+    // The other person in a 1:1 chat ("uidA_uidB").
+    function peerOf(chatId) {
+      let ids = chatId.split('_');
+      return ids[0] == request.auth.uid ? ids[1] : ids[0];
+    }
+
+    // [owner] has blocked [other] (the list on owner's profile).
+    function hasBlocked(owner, other) {
+      return other in get(/databases/$(database)/documents/users/$(owner)).data.get('blocked', []);
+    }
+
+    function blockedEitherWay(a, b) {
+      return hasBlocked(a, b) || hasBlocked(b, a);
+    }
+
+    function isFriendOf(uid) {
+      return exists(/databases/$(database)/documents/friends/$(request.auth.uid)/list/$(uid));
+    }
+
     function groupExists(groupId) {
       return exists(/databases/$(database)/documents/groups/$(groupId));
     }
@@ -90,6 +109,13 @@ service cloud.firestore {
         request.resource.data.senderId == request.auth.uid;
       allow read, delete: if isLoggedIn() &&
         resource.data.senderId == request.auth.uid;
+      // "Send now" / "Change time": only the time moves, never the content.
+      allow update: if isLoggedIn() &&
+        resource.data.senderId == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['sendAt', 'relay']) &&
+        request.resource.data.relay.diff(resource.data.relay).affectedKeys()
+          .hasOnly(['clientTs']);
     }
 
     match /reports/{reportId} {
@@ -130,7 +156,11 @@ service cloud.firestore {
     // Relay: end-to-end encrypted messages waiting to be delivered.
     // Only the two people in the chat can touch them.
     match /messages/{chatId}/msgs/{msgId} {
-      allow read, write: if inChat(chatId);
+      allow read, update, delete: if inChat(chatId);
+      // Sending (messages, reactions, edits) only between friends: after
+      // "Remove friend" the history stays on both phones, but nothing new
+      // can be sent either way.
+      allow create: if inChat(chatId) && isFriendOf(peerOf(chatId));
     }
 
     // ── Groups ──────────────────────────────────────────────────────────────
@@ -152,7 +182,7 @@ service cloud.firestore {
             (
               resource.data.get('onlyAdminsEdit', false) == false ||
               !request.resource.data.diff(resource.data).affectedKeys()
-                .hasAny(['name', 'image', 'description', 'pinned'])
+                .hasAny(['name', 'image', 'photo', 'description', 'pinned'])
             )
           )
         );
@@ -161,6 +191,21 @@ service cloud.firestore {
     }
 
     // Who asked to join through the invite link (written by the server).
+    // Who is in a group's voice room: uid → last heartbeat (ms). Members
+    // read it; each member writes only their own entry.
+    match /voiceRooms/{groupId} {
+      allow read: if inGroup(groupId);
+      allow create: if inGroup(groupId) &&
+        request.resource.data.keys().hasOnly(['participants']) &&
+        request.resource.data.participants.keys().hasOnly([request.auth.uid]);
+      allow update: if inGroup(groupId) &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['participants']) &&
+        request.resource.data.participants
+          .diff(resource.data.get('participants', {})).affectedKeys()
+          .hasOnly([request.auth.uid]);
+    }
+
     match /groups/{groupId}/requests/{uid} {
       allow read, delete: if isLoggedIn() && (
         request.auth.uid == uid ||
@@ -236,8 +281,10 @@ service cloud.firestore {
         (resource.data.senderId == request.auth.uid ||
          resource.data.receiverId == request.auth.uid);
       allow list: if isLoggedIn();
+      // No requests between people where one has blocked the other.
       allow create: if isLoggedIn() &&
-        request.resource.data.senderId == request.auth.uid;
+        request.resource.data.senderId == request.auth.uid &&
+        !blockedEitherWay(request.auth.uid, request.resource.data.receiverId);
       allow update: if isLoggedIn() &&
         resource.data.receiverId == request.auth.uid;
       allow delete: if isLoggedIn() &&
@@ -248,14 +295,19 @@ service cloud.firestore {
 
     match /friends/{userId}/list/{friendId} {
       allow read: if isLoggedIn();
-      allow write: if isLoggedIn() &&
+      // Becoming friends is refused while either has blocked the other;
+      // removing a friend always works.
+      allow create, update: if isLoggedIn() &&
+        (isOwner(userId) || request.auth.uid == friendId) &&
+        !blockedEitherWay(userId, friendId);
+      allow delete: if isLoggedIn() &&
         (isOwner(userId) || request.auth.uid == friendId);
     }
 
     // ── Notifications ───────────────────────────────────────────────────────
     match /notifications/{userId}/list/{notifId} {
       allow read: if isOwner(userId);
-      allow create: if isLoggedIn();
+      allow create: if isLoggedIn() && !hasBlocked(userId, request.auth.uid);
       allow update, delete: if isOwner(userId);
     }
 
@@ -268,8 +320,11 @@ service cloud.firestore {
          request.auth.uid in resource.data.receiverIds)
       );
       allow list: if isLoggedIn();
+      // A 1:1 call only rings a friend.
       allow create: if isLoggedIn() &&
-        request.resource.data.callerId == request.auth.uid;
+        request.resource.data.callerId == request.auth.uid &&
+        (request.resource.data.get('isGroup', false) == true ||
+         isFriendOf(request.resource.data.receiverId));
       allow update: if isLoggedIn() && (
         resource.data.callerId == request.auth.uid ||
         resource.data.receiverId == request.auth.uid ||

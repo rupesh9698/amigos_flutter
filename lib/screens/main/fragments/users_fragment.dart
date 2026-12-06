@@ -66,11 +66,15 @@ class _UsersFragmentState extends State<UsersFragment> {
   Future<void> _handleAction(UserModel user, FriendStatus status) async {
     switch (status) {
       case FriendStatus.none:
-        await _firestoreService.sendFriendRequest(
-          senderId: _currentUid,
-          receiverId: user.uid,
-        );
-        _showSnack('Friend request sent to ${user.name}');
+        try {
+          await _firestoreService.sendFriendRequest(
+            senderId: _currentUid,
+            receiverId: user.uid,
+          );
+          _showSnack('Friend request sent to ${user.name}');
+        } on FriendRequestBlocked catch (e) {
+          _showSnack(e.message.tr);
+        }
         break;
 
       case FriendStatus.requestSent:

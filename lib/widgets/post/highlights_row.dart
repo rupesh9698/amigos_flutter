@@ -1,10 +1,9 @@
+import '../../services/secure_media.dart';
 import 'package:amigos/l10n/l10n.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 
 import '../../config/app_colors.dart';
-import '../../config/cache_config.dart';
 import '../../screens/post/story_viewer_screen.dart';
 import '../../services/story_service.dart';
 import '../common/animations.dart';
@@ -88,18 +87,24 @@ class HighlightsRow extends StatelessWidget {
                           backgroundColor: AppColors.primary.withValues(
                             alpha: 0.12,
                           ),
-                          backgroundImage: h.cover.isEmpty
-                              ? null
-                              : CachedNetworkImageProvider(
-                                  h.cover,
-                                  cacheManager: StoryCacheManager.instance,
-                                ),
                           child: h.cover.isEmpty
                               ? Icon(
                                   Icons.auto_stories_rounded,
                                   color: AppColors.primary,
                                 )
-                              : null,
+                              : ClipOval(
+                                  child: RetryingSecureImage(
+                                    ref: h.cover,
+                                    story: true,
+                                    width: 54,
+                                    height: 54,
+                                    decodeWidth: 162,
+                                    placeholder: const SizedBox(
+                                      width: 54,
+                                      height: 54,
+                                    ),
+                                  ),
+                                ),
                         ),
                       ),
                       const SizedBox(height: 4),

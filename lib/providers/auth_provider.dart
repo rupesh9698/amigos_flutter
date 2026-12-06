@@ -1,4 +1,4 @@
-import '../services/home_widgets.dart';
+import '../services/reminder_service.dart';
 import '../services/story_service.dart';
 import '../services/live_location_service.dart';
 import '../services/relationships.dart';
@@ -12,6 +12,7 @@ import '../services/auth_service.dart';
 import '../services/chat_repository.dart';
 import '../services/notification_service.dart';
 import '../services/user_cache.dart';
+import '../services/voice_room_service.dart';
 
 enum AuthStatus {
   initial,
@@ -55,6 +56,7 @@ class AuthProvider extends ChangeNotifier {
       _currentUser = user;
       if (user != null) {
         _status = AuthStatus.authenticated;
+        Relationships.start(user.uid);
       } else if (_status != AuthStatus.loading &&
           _status != AuthStatus.codeSent) {
         // Don't knock an in-progress login back to "unauthenticated".
@@ -200,10 +202,11 @@ class AuthProvider extends ChangeNotifier {
     await ChatRepository.instance.reset();
     UserCache.instance.clear();
     StoryService.instance.reset();
+    ReminderService.instance.reset();
+    unawaited(VoiceRoomService.instance.leave());
     AppSettings.instance.unbind();
     Relationships.reset();
     await NotificationService.instance.cancelAll();
-    await HomeWidgets.clear();
   }
 
   void clearError() {

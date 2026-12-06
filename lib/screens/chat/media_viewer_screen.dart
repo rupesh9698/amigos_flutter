@@ -7,9 +7,10 @@ import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:path/path.dart' as p;
 
+import '../../widgets/media/zoomable_image.dart';
 import '../../services/document_opener.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:video_player/video_player.dart';
+import '../../widgets/media/full_video_player.dart';
 
 import '../../config/app_colors.dart';
 import '../../models/message_model.dart';
@@ -75,6 +76,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   late final List<MessageModel> _items = [...widget.items];
   late int _index = widget.initialIndex;
   bool _chrome = true;
+
+  /// A zoomed-in photo pans instead of swiping to the next one.
+  bool _zoomed = false;
   final Map<String, int> _turns = {};
   late final Set<String> _starred = {
     for (final m in widget.items)
@@ -181,13 +185,20 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
           PageView.builder(
             controller: _pages,
             itemCount: _items.length,
-            onPageChanged: (i) => setState(() => _index = i),
+            physics: _zoomed ? const NeverScrollableScrollPhysics() : null,
+            onPageChanged: (i) => setState(() {
+              _index = i;
+              _zoomed = false;
+            }),
             itemBuilder: (context, i) => _MediaPage(
               key: ValueKey(_items[i].id),
               message: _items[i],
               active: i == _index,
               quarterTurns: _turns[_items[i].id] ?? 0,
               onTap: _toggleChrome,
+              onZoomChanged: (z) {
+                if (z != _zoomed) setState(() => _zoomed = z);
+              },
             ),
           ),
 
@@ -421,6 +432,7 @@ class _MediaPage extends StatefulWidget {
   final bool active;
   final int quarterTurns;
   final VoidCallback onTap;
+  final ValueChanged<bool> onZoomChanged;
 
   const _MediaPage({
     super.key,
@@ -428,6 +440,7 @@ class _MediaPage extends StatefulWidget {
     required this.active,
     required this.quarterTurns,
     required this.onTap,
+    required this.onZoomChanged,
   });
 
   @override
@@ -438,7 +451,9 @@ class _MediaPageState extends State<_MediaPage> {
   final ChatRepository _repo = ChatRepository.instance;
   String? _path;
   bool _failed = false;
-  VideoPlayerController? _video;
+
+  /// Download progress (0–1) while the file is being fetched.
+  double? _progress;
 
   bool get _isVideo => widget.message.type == MessageType.video;
 
@@ -446,50 +461,22 @@ class _MediaPageState extends State<_MediaPage> {
   void initState() {
     super.initState();
     _path = _repo.localFilePath(widget.message);
-    if (_path == null) {
-      _fetch();
-    } else if (_isVideo) {
-      _initVideo();
-    }
+    if (_path == null) _fetch();
   }
 
   Future<void> _fetch() async {
     setState(() => _failed = false);
-    final path = await _repo.downloadMedia(widget.message);
+    final path = await _repo.downloadMedia(
+      widget.message,
+      onProgress: (x) {
+        if (mounted) setState(() => _progress = x);
+      },
+    );
     if (!mounted) return;
     setState(() {
       _path = path;
       _failed = path == null;
     });
-    if (path != null && _isVideo) _initVideo();
-  }
-
-  Future<void> _initVideo() async {
-    final controller = VideoPlayerController.file(File(_path!));
-    _video = controller;
-    await controller.initialize();
-    controller.addListener(_onVideo);
-    if (!mounted) return;
-    if (widget.active) await controller.play();
-    setState(() {});
-  }
-
-  void _onVideo() {
-    if (mounted) setState(() {});
-  }
-
-  @override
-  void didUpdateWidget(_MediaPage old) {
-    super.didUpdateWidget(old);
-    // Swiped away: stop playing.
-    if (old.active && !widget.active) _video?.pause();
-  }
-
-  @override
-  void dispose() {
-    _video?.removeListener(_onVideo);
-    _video?.dispose();
-    super.dispose();
   }
 
   @override
@@ -510,7 +497,7 @@ class _MediaPageState extends State<_MediaPage> {
                 TextButton(onPressed: _fetch, child: Text('Try again'.tr)),
               ],
             )
-          : const CircularProgressIndicator(color: Colors.white);
+          : DownloadProgress(progress: _progress);
       return GestureDetector(
         onTap: widget.onTap,
         child: Container(
@@ -521,76 +508,45 @@ class _MediaPageState extends State<_MediaPage> {
     }
 
     if (_isVideo) {
-      final v = _video;
-      final ready = v != null && v.value.isInitialized;
-      child = ready
-          ? Stack(
-              alignment: Alignment.center,
-              children: [
-                AspectRatio(
-                  aspectRatio: v.value.aspectRatio,
-                  child: VideoPlayer(v),
-                ),
-                GestureDetector(
-                  onTap: () => v.value.isPlaying ? v.pause() : v.play(),
-                  child: AnimatedOpacity(
-                    opacity: v.value.isPlaying ? 0 : 1,
-                    duration: const Duration(milliseconds: 200),
-                    child: Container(
-                      width: 64,
-                      height: 64,
-                      decoration: const BoxDecoration(
-                        color: Colors.black54,
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(
-                        Icons.play_arrow_rounded,
-                        color: Colors.white,
-                        size: 38,
-                      ),
-                    ),
-                  ),
-                ),
-                Positioned(
-                  left: 16,
-                  right: 16,
-                  bottom: 90,
-                  child: VideoProgressIndicator(
-                    v,
-                    allowScrubbing: true,
-                    colors: const VideoProgressColors(
-                      playedColor: AppColors.primary,
-                      bufferedColor: Colors.white24,
-                      backgroundColor: Colors.white12,
-                    ),
-                  ),
-                ),
-              ],
-            )
-          : const CircularProgressIndicator(color: Colors.white);
+      // Swiped away: the player is rebuilt paused (autoPlay false).
+      return ColoredBox(
+        color: Colors.black,
+        child: FullVideoPlayer(
+          key: ValueKey(path),
+          file: File(path),
+          autoPlay: widget.active,
+          quarterTurns: widget.quarterTurns,
+          onTap: widget.onTap,
+          bottomInset: 64,
+          onOpenElsewhere: () => DocumentOpener.openElsewhere(
+            context,
+            path: path,
+            name: 'video.mp4',
+          ),
+        ),
+      );
     } else {
-      child = InteractiveViewer(
-        minScale: 1,
-        maxScale: 5,
-        child: Image.file(
-          File(path),
-          fit: BoxFit.contain,
-          gaplessPlayback: true,
-          errorBuilder: (_, _, _) => const Icon(
-            Icons.broken_image_outlined,
-            color: Colors.white54,
-            size: 48,
+      // Zooms over the whole screen; double-tap zooms in and back out.
+      return ColoredBox(
+        color: Colors.black,
+        child: ZoomableImage(
+          onTap: widget.onTap,
+          onZoomChanged: widget.onZoomChanged,
+          child: RotatedBox(
+            quarterTurns: widget.quarterTurns,
+            child: Image.file(
+              File(path),
+              fit: BoxFit.contain,
+              gaplessPlayback: true,
+              errorBuilder: (_, _, _) => const Icon(
+                Icons.broken_image_outlined,
+                color: Colors.white54,
+                size: 48,
+              ),
+            ),
           ),
         ),
       );
     }
-    return GestureDetector(
-      onTap: widget.onTap,
-      child: Container(
-        color: Colors.black,
-        alignment: Alignment.center,
-        child: RotatedBox(quarterTurns: widget.quarterTurns, child: child),
-      ),
-    );
   }
 }

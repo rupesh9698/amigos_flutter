@@ -15,12 +15,4 @@
     <style name="NormalTheme" parent="Theme.AppCompat.Light.NoActionBar">
         <item name="android:windowBackground">?android:colorBackground</item>
     </style>
-
-    <!-- Photo cropper. Android 15+ draws every screen edge-to-edge; this
-         keeps the cropper's toolbar clear of the status bar without using
-         the status-bar colour APIs that Android 15 deprecated. -->
-    <style name="UCropTheme" parent="Theme.AppCompat.Light.NoActionBar">
-        <item name="android:fitsSystemWindows">true</item>
-        <item name="android:windowLightStatusBar">true</item>
-    </style>
 </resources>

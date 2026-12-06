@@ -1,8 +1,14 @@
+import 'dart:async';
+import 'secure_media.dart';
 import 'e2e/chunked_media.dart';
 import 'background.dart';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_app_check/firebase_app_check.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:path/path.dart' as path;
@@ -11,6 +17,14 @@ import 'package:uuid/uuid.dart';
 import 'package:video_compress/video_compress.dart';
 
 import 'e2e/e2e_service.dart';
+
+/// Where a large upload keeps its progress between tries, so a broken
+/// upload (poor network, app closed) carries on instead of starting over.
+class UploadMemory {
+  final Future<String?> Function() read;
+  final Future<void> Function(String? value) write;
+  const UploadMemory({required this.read, required this.write});
+}
 
 class StorageService {
   final FirebaseStorage _storage = FirebaseStorage.instance;
@@ -22,9 +36,57 @@ class StorageService {
     required String userId,
   }) async {
     final compressed = await _compressImage(imageFile);
-    final ref = _storage.ref().child('profile_pictures/$userId.jpg');
-    await ref.putFile(compressed);
-    return await ref.getDownloadURL();
+    // Encrypted; the key lives in the profile document (see SecureMedia).
+    // A new file (and so a new address) for every photo: overwriting one
+    // fixed file paired phones still holding the old key with the new
+    // file, which they could not open (a grey circle instead of a photo).
+    return SecureMedia.uploadFile(
+      compressed,
+      'profile_pictures/$userId/${DateTime.now().millisecondsSinceEpoch}.enc',
+    );
+  }
+
+  /// One photo per person: once the profile points at [keep], every other
+  /// file in [userId]'s photo folder goes (earlier photos, and leftovers of
+  /// uploads that were never saved). Call only after the profile is saved.
+  ///
+  /// The profile itself decides what stays (not only [keep]: another save
+  /// may have finished after this one), and files from the last 10 minutes
+  /// are left alone, since they may belong to a save still in progress. They
+  /// go at the next photo change.
+  Future<void> deleteOtherProfilePictures(
+    String userId,
+    String keep, {
+    bool removed = false,
+  }) async {
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection('users')
+          .doc(userId)
+          .get(const GetOptions(source: Source.server));
+      final saved = SecureMedia.readPhoto(doc.data() ?? const {});
+      final keepPaths = <String>{
+        for (final ref in {keep, saved})
+          if (SecureMedia.urlOf(ref).isNotEmpty)
+            _storage.refFromURL(SecureMedia.urlOf(ref)).fullPath,
+      };
+      final recent = DateTime.now()
+          .subtract(const Duration(minutes: 10))
+          .millisecondsSinceEpoch;
+      final files = await _storage.ref('profile_pictures/$userId').listAll();
+      for (final f in files.items) {
+        if (keepPaths.contains(f.fullPath)) continue;
+        // Named <milliseconds>.enc when uploaded.
+        final made = int.tryParse(f.name.split('.').first);
+        // The photo was removed and the profile has none: nothing recent is
+        // waiting to be used either, so every file goes.
+        final all = removed && saved.isEmpty;
+        if (!all && (made == null || made > recent)) continue;
+        await f.delete().catchError((_) {});
+      }
+    } catch (_) {
+      // Tidying only: the next photo change tries again.
+    }
   }
 
   // ─── Upload Chat Image ────────────────────────────────────────────────────
@@ -159,6 +221,9 @@ class StorageService {
     required String chatId,
     Uint8List? key,
     Function(double progress)? onProgress,
+
+    /// Large files only: lets a later try resume this upload.
+    UploadMemory? memory,
   }) async {
     final mediaKey = key ?? E2eService.newMediaKey();
     if (await file.length() < ChunkedMedia.threshold) {
@@ -172,32 +237,227 @@ class StorageService {
       return (url: url, key: base64.encode(mediaKey));
     }
 
-    // Large file: encrypt piece by piece into a temporary file and upload
-    // that, so the phone never holds the whole file in memory.
+    // Large file: encrypt piece by piece into a file and upload that, so
+    // the phone never holds the whole file in memory.
+    if (memory != null) {
+      return _uploadLargeResumable(
+        file: file,
+        folder: folder,
+        chatId: chatId,
+        key: mediaKey,
+        memory: memory,
+        onProgress: onProgress,
+      );
+    }
     final tmpDir = await getTemporaryDirectory();
     final sealed = File(path.join(tmpDir.path, '${_uuid.v4()}.enc'));
     try {
       await ChunkedMedia.seal(file, sealed, mediaKey);
       final ref = _storage.ref().child('$folder/$chatId/${_uuid.v4()}.enc');
-      final task = ref.putFile(
-        sealed,
-        SettableMetadata(contentType: 'application/octet-stream'),
-      );
-      final sub = task.snapshotEvents.listen((snap) {
-        if (snap.totalBytes > 0) {
-          onProgress?.call(snap.bytesTransferred / snap.totalBytes);
-        }
-      }, onError: (_) {});
-      try {
-        await task;
-      } finally {
-        await sub.cancel();
-      }
+      await _putFile(ref, sealed, onProgress);
       return (url: await ref.getDownloadURL(), key: base64.encode(mediaKey));
     } finally {
       try {
         if (sealed.existsSync()) await sealed.delete();
       } catch (_) {}
+    }
+  }
+
+  Future<void> _putFile(
+    Reference ref,
+    File file,
+    Function(double progress)? onProgress,
+  ) async {
+    final task = ref.putFile(
+      file,
+      SettableMetadata(contentType: 'application/octet-stream'),
+    );
+    final sub = task.snapshotEvents.listen((snap) {
+      if (snap.totalBytes > 0) {
+        onProgress?.call(snap.bytesTransferred / snap.totalBytes);
+      }
+    }, onError: (_) {});
+    try {
+      await task;
+    } finally {
+      await sub.cancel();
+    }
+  }
+
+  /// Piece size for resumable uploads (a multiple of 256 KiB).
+  static const int _piece = 8 * 1024 * 1024;
+
+  /// A large encrypted file through Storage's resumable upload protocol.
+  /// The sealed file, its key and the upload session are remembered in
+  /// [memory]: a later try (even after the app restarts) asks the server
+  /// how much it already has and sends only the rest.
+  Future<({String url, String key})> _uploadLargeResumable({
+    required File file,
+    required String folder,
+    required String chatId,
+    required Uint8List key,
+    required UploadMemory memory,
+    Function(double progress)? onProgress,
+  }) async {
+    Map<String, dynamic>? state;
+    try {
+      final raw = await memory.read();
+      if (raw != null) state = jsonDecode(raw) as Map<String, dynamic>;
+    } catch (_) {}
+    File? sealed = state == null ? null : File('${state['f']}');
+    if (state == null || !sealed!.existsSync()) {
+      final dir = Directory(
+        path.join((await getApplicationSupportDirectory()).path, 'uploads'),
+      );
+      await dir.create(recursive: true);
+      // Leftovers of uploads that never finished (message deleted, …).
+      final old = DateTime.now().subtract(const Duration(days: 7));
+      try {
+        for (final f in dir.listSync().whereType<File>()) {
+          if (f.statSync().modified.isBefore(old)) f.deleteSync();
+        }
+      } catch (_) {}
+      sealed = File(path.join(dir.path, '${_uuid.v4()}.enc'));
+      await ChunkedMedia.seal(file, sealed, key);
+      state = {
+        'f': sealed.path,
+        'n': '$folder/$chatId/${_uuid.v4()}.enc',
+        'k': base64.encode(key),
+      };
+      await memory.write(jsonEncode(state));
+    }
+    final name = state['n'] as String;
+    final keyText = state['k'] as String;
+    final ref = _storage.ref(name);
+
+    Future<void> done() async {
+      await memory.write(null);
+      try {
+        if (sealed!.existsSync()) await sealed.delete();
+      } catch (_) {}
+    }
+
+    try {
+      await _resumableSend(sealed, name, state, memory, onProgress);
+    } on _NoResumable catch (e) {
+      // The server would not take it this way: a plain upload instead.
+      debugPrint('resumable upload unavailable: ${e.reason}');
+      await _putFile(ref, sealed, onProgress);
+    }
+    final url = await ref.getDownloadURL();
+    await done();
+    return (url: url, key: keyText);
+  }
+
+  Future<Map<String, String>> _restHeaders() async {
+    final token = await FirebaseAuth.instance.currentUser?.getIdToken();
+    if (token == null) throw const _NoResumable('signed out');
+    String? appCheck;
+    try {
+      appCheck = await FirebaseAppCheck.instance.getToken();
+    } catch (_) {}
+    return {
+      'Authorization': 'Firebase $token',
+      'X-Firebase-AppCheck': ?appCheck,
+      'X-Goog-Upload-Protocol': 'resumable',
+    };
+  }
+
+  Future<void> _resumableSend(
+    File sealed,
+    String name,
+    Map<String, dynamic> state,
+    UploadMemory memory,
+    Function(double progress)? onProgress,
+  ) async {
+    final size = await sealed.length();
+    final bucket = _storage.bucket;
+    var session = state['u'] as String?;
+    var offset = 0;
+    var fresh = false;
+
+    if (session != null) {
+      // How much does the server have already?
+      final r = await http
+          .post(
+            Uri.parse(session),
+            headers: {
+              ...await _restHeaders(),
+              'X-Goog-Upload-Command': 'query',
+            },
+          )
+          .timeout(const Duration(seconds: 30));
+      final status = r.headers['x-goog-upload-status'];
+      if (r.statusCode == 200 && status == 'final') return;
+      if (r.statusCode == 200 && status == 'active') {
+        offset =
+            int.tryParse(r.headers['x-goog-upload-size-received'] ?? '') ?? 0;
+      } else {
+        session = null; // expired or unknown: start a new one
+      }
+    }
+
+    if (session == null) {
+      final uri = Uri.https(
+        'firebasestorage.googleapis.com',
+        '/v0/b/$bucket/o',
+        {'name': name},
+      );
+      final r = await http
+          .post(
+            uri,
+            headers: {
+              ...await _restHeaders(),
+              'X-Goog-Upload-Command': 'start',
+              'X-Goog-Upload-Header-Content-Length': '$size',
+              'X-Goog-Upload-Header-Content-Type': 'application/octet-stream',
+              'Content-Type': 'application/json; charset=utf-8',
+            },
+            body: jsonEncode({
+              'name': name,
+              'contentType': 'application/octet-stream',
+            }),
+          )
+          .timeout(const Duration(seconds: 30));
+      session = r.headers['x-goog-upload-url'];
+      if (r.statusCode != 200 || session == null) {
+        throw _NoResumable('start ${r.statusCode}');
+      }
+      state['u'] = session;
+      await memory.write(jsonEncode(state));
+      fresh = true;
+    }
+
+    final raf = await sealed.open();
+    try {
+      while (offset < size) {
+        final length = (size - offset) < _piece ? size - offset : _piece;
+        final last = offset + length >= size;
+        await raf.setPosition(offset);
+        final bytes = await raf.read(length);
+        onProgress?.call(offset / size);
+        final r = await http
+            .post(
+              Uri.parse(session),
+              headers: {
+                ...await _restHeaders(),
+                'X-Goog-Upload-Command': last ? 'upload, finalize' : 'upload',
+                'X-Goog-Upload-Offset': '$offset',
+              },
+              body: bytes,
+            )
+            .timeout(const Duration(minutes: 2));
+        if (r.statusCode == 403 && fresh && offset == 0) {
+          throw _NoResumable('upload ${r.statusCode}');
+        }
+        if (r.statusCode != 200) {
+          throw HttpException('resumable upload ${r.statusCode}');
+        }
+        offset += length;
+      }
+      onProgress?.call(1);
+    } finally {
+      await raf.close();
     }
   }
 
@@ -219,15 +479,13 @@ class StorageService {
     required String groupId,
   }) async {
     final compressed = await _compressImage(imageFile);
-    final ref = _storage.ref().child('group_pictures/$groupId.jpg');
-    await ref.putFile(compressed);
-    return await ref.getDownloadURL();
+    return SecureMedia.uploadFile(compressed, 'group_pictures/$groupId.enc');
   }
 
   // ─── Delete File by URL ───────────────────────────────────────────────────
   Future<void> deleteFileByUrl(String url) async {
     try {
-      final ref = _storage.refFromURL(url);
+      final ref = _storage.refFromURL(SecureMedia.urlOf(url));
       await ref.delete();
     } catch (_) {
       // File may not exist, ignore
@@ -368,4 +626,10 @@ class StorageService {
       return null;
     }
   }
+}
+
+/// The resumable protocol is not usable here (fall back to a plain upload).
+class _NoResumable implements Exception {
+  final String reason;
+  const _NoResumable(this.reason);
 }

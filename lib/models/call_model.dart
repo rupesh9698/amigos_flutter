@@ -20,6 +20,10 @@ class CallModel {
   final bool isLink;
   final String linkCode;
 
+  /// A phone of the person called has shown the call (it is really
+  /// ringing there, not just sent). Apps before 1.5.0 never say so.
+  final bool rang;
+
   CallModel({
     required this.id,
     required this.callerId,
@@ -33,6 +37,7 @@ class CallModel {
     this.receiverIds = const [],
     this.isLink = false,
     this.linkCode = '',
+    this.rang = false,
   });
 
   factory CallModel.fromMap(Map<String, dynamic> map, String id) {
@@ -54,6 +59,7 @@ class CallModel {
       receiverIds: List<String>.from(map['receiverIds'] ?? []),
       isLink: map['isLink'] == true,
       linkCode: (map['linkCode'] ?? '').toString(),
+      rang: map['rangAt'] != null,
     );
   }
 

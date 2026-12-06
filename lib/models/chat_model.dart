@@ -29,9 +29,18 @@ class ChatModel {
     this.read = const {},
   });
 
-  /// Get the other participant's UID
+  /// Get the other participant's UID (my own in "Message yourself").
   String otherUserId(String currentUid) {
-    return participants.firstWhere((id) => id != currentUid, orElse: () => '');
+    return participants.firstWhere(
+      (id) => id != currentUid,
+      orElse: () => isSelf ? currentUid : '',
+    );
+  }
+
+  /// "Message yourself": a chat whose only participant is me.
+  bool get isSelf {
+    final ids = id.split('_');
+    return ids.length == 2 && ids[0] == ids[1];
   }
 
   /// Unread count for a specific user

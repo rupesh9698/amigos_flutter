@@ -1,3 +1,4 @@
+import 'secure_media.dart';
 import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -101,7 +102,7 @@ class UsernameService {
   ) => {
     'name': display,
     'username': lower,
-    'profilePic': profilePic,
+    ...SecureMedia.photoFields(profilePic, oldField: 'profilePic'),
     'profileComplete': true,
     'online': true,
     'lastSeen': FieldValue.serverTimestamp(),

@@ -7,7 +7,6 @@ import '../friend/friends_list_screen.dart';
 import '../../services/app_settings.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import '../../config/app_colors.dart';
 import '../../config/app_routes.dart';
 import '../../models/post_model.dart';
@@ -38,11 +37,15 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
     try {
       switch (status) {
         case FriendStatus.none:
-          await _firestoreService.sendFriendRequest(
-            senderId: _currentUid,
-            receiverId: otherUser.uid,
-          );
-          _showSnack('Friend request sent to ${otherUser.name}');
+          try {
+            await _firestoreService.sendFriendRequest(
+              senderId: _currentUid,
+              receiverId: otherUser.uid,
+            );
+            _showSnack('Friend request sent to ${otherUser.name}');
+          } on FriendRequestBlocked catch (e) {
+            _showSnack(e.message.tr);
+          }
           break;
 
         case FriendStatus.requestSent:
@@ -135,9 +138,9 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
         context: context,
         builder: (ctx) => AlertDialog(
           title: Text('Block ${user.name}?'),
-          content: const Text(
-            'They will not be able to message or call you. They are not told '
-            'that you blocked them.',
+          content: Text(
+            'They will be removed from your friends. Neither of you can send messages, calls or friend requests, and they will not see your photo, online status or stories. Your chat stays. They are not told that you blocked them.'
+                .tr,
           ),
           actions: [
             TextButton(
@@ -153,7 +156,9 @@ class _OtherUserProfileScreenState extends State<OtherUserProfileScreen> {
       );
       if (ok != true) return;
     }
-    await settings.setBlocked(user.uid, !blocked);
+    blocked
+        ? await _firestoreService.unblock(user.uid)
+        : await _firestoreService.block(me: _currentUid, other: user.uid);
     if (mounted) {
       setState(() {});
       showAppSnack(context, blocked ? 'Unblocked'.tr : 'Blocked'.tr);
@@ -505,24 +510,10 @@ class _OtherUserHeader extends StatelessWidget {
                         ),
                       )
                     : null,
-                child: CircleAvatar(
+                child: AppAvatar(
+                  imageUrl: user.profilePic,
+                  name: user.name,
                   radius: 48,
-                  backgroundColor: AppColors.primary.withValues(alpha: 0.15),
-                  backgroundImage: user.profilePic.isNotEmpty
-                      ? CachedNetworkImageProvider(user.profilePic)
-                      : null,
-                  child: user.profilePic.isEmpty
-                      ? Text(
-                          user.name.isNotEmpty
-                              ? user.name[0].toUpperCase()
-                              : '?',
-                          style: const TextStyle(
-                            fontSize: 36,
-                            fontWeight: FontWeight.bold,
-                            color: AppColors.primary,
-                          ),
-                        )
-                      : null,
                 ),
               ),
               Container(

@@ -98,6 +98,23 @@ class MessageModel {
 
   bool get hasReply => replyToId != null && replyToContent != null;
 
+  /// A shared checklist (sent as a poll, so older apps still show its
+  /// items): `extra` has `cl: true`, `it` = [{k, t}] and `done` = {k: uid}.
+  bool get isChecklist => type == MessageType.poll && extra['cl'] == true;
+
+  /// The checklist's items: (key, text), in the order they were added.
+  List<({String key, String text})> get checklistItems => [
+    for (final e in (extra['it'] as List? ?? const []))
+      if (e is Map && e['k'] != null)
+        (key: e['k'].toString(), text: (e['t'] ?? '').toString()),
+  ];
+
+  /// Item key → who ticked it.
+  Map<String, String> get checklistDone => {
+    for (final e in ((extra['done'] as Map?) ?? const {}).entries)
+      e.key.toString(): e.value.toString(),
+  };
+
   /// Photo / GIF / sticker / video — shown as a picture in the bubble.
   bool get isMedia =>
       type == MessageType.image ||
@@ -141,6 +158,7 @@ class MessageModel {
       case MessageType.contact:
         return '👤 ${extra['name'] ?? 'Contact'}';
       case MessageType.poll:
+        if (isChecklist) return '📋 ${extra['q'] ?? 'Checklist'}';
         return '📊 ${extra['q'] ?? 'Poll'}';
     }
   }
