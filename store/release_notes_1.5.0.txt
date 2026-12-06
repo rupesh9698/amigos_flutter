@@ -1,30 +1,39 @@
 <en-US>
-Welcome to Amigos!
-• Private chats with end-to-end encrypted messages
-• Voice and video calls, group calls and call links
-• Stories with photos, videos, polls and questions
-• Groups with admins, invite links and @mentions
-• Photos, videos with captions, voice notes, documents and live location
-• Private mode, locked chats, view once and two-step PIN
-• Backup to Google Drive and multiple accounts on one phone
+New in 1.5.0:
+• Chat folders, scheduled messages and message reminders
+• Message yourself, shared albums and checklists
+• Group voice rooms and screen sharing in group calls
+• Music and emoji reactions on stories
+• Delivery and read times in Message info
+• Edit photo and video captions
+• Export a chat; call history is now backed up
+• Large files resume after a network drop
+• Missed call? Call again or leave a voice message
+• Better Bluetooth audio, notifications and many fixes
 </en-US>
 <hi-IN>
-Amigos में आपका स्वागत है!
-• एंड-टू-एंड एन्क्रिप्टेड मैसेज के साथ प्राइवेट चैट
-• वॉइस और वीडियो कॉल, ग्रुप कॉल और कॉल लिंक
-• फ़ोटो, वीडियो, पोल और सवालों वाली स्टोरी
-• एडमिन, इनवाइट लिंक और @मेंशन वाले ग्रुप
-• कैप्शन वाली फ़ोटो और वीडियो, वॉइस नोट, डॉक्यूमेंट और लाइव लोकेशन
-• प्राइवेट मोड, लॉक्ड चैट, व्यू वन्स और टू-स्टेप PIN
-• Google Drive पर बैकअप और एक फ़ोन पर कई अकाउंट
+1.5.0 में नया:
+• चैट फ़ोल्डर, शेड्यूल किए गए मैसेज और मैसेज रिमाइंडर
+• खुद को मैसेज करें, शेयर्ड एल्बम और चेकलिस्ट
+• ग्रुप वॉइस रूम और ग्रुप कॉल में स्क्रीन शेयर
+• स्टोरी पर म्यूज़िक और इमोजी रिएक्शन
+• मैसेज इन्फ़ो में डिलीवर और पढ़े जाने का समय
+• फ़ोटो और वीडियो के कैप्शन बदलें
+• चैट एक्सपोर्ट करें; कॉल हिस्ट्री का भी बैकअप
+• नेटवर्क टूटने के बाद बड़ी फ़ाइलें वहीं से जारी
+• मिस्ड कॉल? दोबारा कॉल करें या वॉइस मैसेज छोड़ें
+• बेहतर ब्लूटूथ ऑडियो, नोटिफ़िकेशन और कई सुधार
 </hi-IN>
 <mr-IN>
-Amigos मध्ये तुमचे स्वागत आहे!
-• एंड-टू-एंड एन्क्रिप्टेड मेसेजसह प्रायव्हेट चॅट
-• व्हॉइस आणि व्हिडिओ कॉल, ग्रुप कॉल आणि कॉल लिंक
-• फोटो, व्हिडिओ, पोल आणि प्रश्नांसह स्टोरी
-• ॲडमिन, इनव्हाइट लिंक आणि @मेन्शनसह ग्रुप
-• कॅप्शनसह फोटो आणि व्हिडिओ, व्हॉइस नोट, डॉक्युमेंट आणि लाइव्ह लोकेशन
-• प्रायव्हेट मोड, लॉक केलेल्या चॅट, व्ह्यू वन्स आणि टू-स्टेप PIN
-• Google Drive वर बॅकअप आणि एका फोनवर अनेक अकाउंट
+1.5.0 मध्ये नवीन:
+• चॅट फोल्डर, शेड्यूल केलेले मेसेज आणि मेसेज रिमाइंडर
+• स्वतःला मेसेज करा, शेअर्ड अल्बम आणि चेकलिस्ट
+• ग्रुप व्हॉइस रूम आणि ग्रुप कॉलमध्ये स्क्रीन शेअर
+• स्टोरीवर म्युझिक आणि इमोजी रिॲक्शन
+• मेसेज माहितीमध्ये पोहोचल्याची आणि वाचल्याची वेळ
+• फोटो आणि व्हिडिओचे कॅप्शन बदला
+• चॅट एक्सपोर्ट करा; कॉल हिस्ट्रीचाही बॅकअप
+• नेटवर्क तुटल्यावर मोठ्या फाइल्स तिथूनच पुढे सुरू
+• मिस्ड कॉल? पुन्हा कॉल करा किंवा व्हॉइस मेसेज पाठवा
+• चांगला ब्लूटूथ ऑडिओ, नोटिफिकेशन आणि अनेक सुधारणा
 </mr-IN>
