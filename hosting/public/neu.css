@@ -1,0 +1,84 @@
+/* Amigos website: shared neumorphic ("soft UI") styles.
+   Everything sits on one background colour. Raised elements get a light
+   shadow up-left and a dark one down-right; pressed (inset) ones get the
+   same shadows inside. */
+
+:root {
+  --bg: #e8e9f3;
+  --text: #29274a;
+  --muted: #5d5b7e;
+  --line: rgba(41, 39, 74, 0.08);
+  --hi: rgba(255, 255, 255, 0.95);
+  --lo: rgba(163, 167, 198, 0.75);
+  --primary: #6056f0;
+  --orange: #e8681c;
+  --pink: #e23d78;
+  --blue: #1f8fd0;
+  --green: #12a874;
+  --link: #5248e6;
+  --radius: 26px;
+
+  --raise-sm: 4px 4px 9px var(--lo), -4px -4px 9px var(--hi);
+  --raise: 8px 8px 18px var(--lo), -8px -8px 18px var(--hi);
+  --raise-lg: 16px 16px 34px var(--lo), -14px -14px 30px var(--hi);
+  --press-sm: inset 3px 3px 6px var(--lo), inset -3px -3px 6px var(--hi);
+  --press: inset 6px 6px 12px var(--lo), inset -6px -6px 12px var(--hi);
+  color-scheme: light;
+}
+
+/* Dark: the same soft shapes on a deep violet. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #26253d; --text: #eceaff; --muted: #b0aed3; --line: rgba(255,255,255,0.07);
+    --hi: rgba(56, 54, 88, 0.9); --lo: rgba(12, 11, 26, 0.75);
+    --primary: #8a83ff; --orange: #ff9a52; --pink: #ff6b9c; --blue: #4db4f0; --green: #34d399; --link: #aaa4ff;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #26253d; --text: #eceaff; --muted: #b0aed3; --line: rgba(255,255,255,0.07);
+  --hi: rgba(56, 54, 88, 0.9); --lo: rgba(12, 11, 26, 0.75);
+  --primary: #8a83ff; --orange: #ff9a52; --pink: #ff6b9c; --blue: #4db4f0; --green: #34d399; --link: #aaa4ff;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; overflow-x: clip; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  line-height: 1.55; -webkit-font-smoothing: antialiased; overflow-x: clip;
+  transition: background-color .3s ease, color .3s ease;
+}
+.topbar, header { transition: background-color .3s ease; }
+a { color: inherit; }
+.wrap { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+[id] { scroll-margin-top: 110px; }
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 20px; text-decoration: none; color: var(--text); }
+.brand img { width: 34px; height: 34px; }
+
+/* Buttons: raised, and pressed in while held. */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 10px;
+  height: 56px; padding: 0 22px; border-radius: 18px; border: 0;
+  background: var(--bg); color: var(--text); text-decoration: none; font: inherit; font-weight: 700;
+  box-shadow: var(--raise); cursor: pointer; transition: box-shadow .18s ease, transform .18s ease, color .18s ease;
+}
+.btn:hover { color: var(--primary); }
+.btn:active { box-shadow: var(--press); transform: scale(.99); }
+.btn.play svg { width: 24px; height: 26px; flex: none; }
+.btn.play span { line-height: 1.15; font-size: 17px; text-align: left; }
+.btn.play small { display: block; font-size: 10.5px; font-weight: 700; color: var(--muted); letter-spacing: .06em; }
+.btn.big { height: 62px; padding: 0 24px; }
+
+/* Round light/dark switch. */
+.theme-toggle {
+  width: 42px; height: 42px; border-radius: 50%; border: 0; padding: 0; background: var(--bg);
+  box-shadow: var(--raise-sm); cursor: pointer; display: grid; place-items: center; flex: none;
+}
+.theme-toggle:active { box-shadow: var(--press-sm); }
+.theme-toggle span { width: 16px; height: 16px; border-radius: 50%; background: var(--orange);
+  box-shadow: 0 0 0 3px var(--bg), 0 0 12px var(--orange); transition: background .3s, box-shadow .3s; }
+.is-dark .theme-toggle span { background: transparent; box-shadow: inset -5px -3px 0 0 var(--primary); }
