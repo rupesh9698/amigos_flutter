@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
 import 'package:amigos/l10n/l10n.dart';
 import 'dart:io';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart' show FirebaseAuth;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:in_app_update/in_app_update.dart';
@@ -12,13 +14,43 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../config/app_colors.dart';
+import '../config/whats_new.dart';
 import '../widgets/common/animations.dart';
+import 'backup_service.dart';
+import 'call_service.dart';
+import 'call_session.dart';
+import 'chat_repository.dart';
+import 'live_location_service.dart';
+import 'local_db.dart';
+import 'notification_service.dart';
+import 'pip_service.dart';
+import 'restore_task.dart';
+import 'two_pane.dart';
+import 'voice_player.dart';
+import 'voice_room_service.dart';
+
+enum UpdateStage {
+  none,
+
+  /// Google Play is downloading it; the old version is still running.
+  downloading,
+
+  /// Downloaded, waiting for a restart.
+  ready,
+  installing,
+  failed,
+
+  /// This is the first start after an update.
+  updated,
+}
 
 /// In-app updates for Android and iOS, with no paid service involved.
 ///
 /// Two layers:
-///  1. Android + Google Play: the native Play in-app update flow (downloads in
-///     the background, then asks to restart). Only works for Play installs.
+///  1. Android + Google Play: the native Play in-app update flow. Play asks and
+///     downloads in the background; the banner on the main screen
+///     (`UpdateBanner`) says how far it is and offers the restart. Only works
+///     for Play installs.
 ///  2. Everywhere (iOS, and Android builds shared as an APK): a tiny Firestore
 ///     document says which build is current and which is the oldest one still
 ///     allowed. Create it once in the Firebase console:
@@ -36,23 +68,83 @@ import '../widgets/common/animations.dart';
 class UpdateService {
   UpdateService._();
 
+  /// What the update banner shows.
+  static final ValueNotifier<UpdateStage> stage = ValueNotifier(
+    UpdateStage.none,
+  );
+
+  /// The version just installed, and what is new in it (for
+  /// [UpdateStage.updated]).
+  static String version = '';
+  static List<String> whatsNew = const [];
+
   static bool _checkedThisLaunch = false;
 
   static Future<void> check(BuildContext context) async {
     if (_checkedThisLaunch || kIsWeb) return;
     _checkedThisLaunch = true;
 
-    if (Platform.isAndroid && await _tryPlayUpdate(context)) return;
+    await _noteVersion();
+    if (Platform.isAndroid) {
+      WidgetsBinding.instance.addObserver(_observer);
+      if (await _tryPlayUpdate()) return;
+    }
     if (!context.mounted) return;
     await _checkRemoteConfig(context);
   }
 
+  /// The banner was closed.
+  static void dismiss() => stage.value = UpdateStage.none;
+
+  // ── "Amigos is updated" ────────────────────────────────────────────────────
+
+  static const String _buildKey = 'last_build';
+
+  static Future<void> _noteVersion() async {
+    try {
+      final info = await PackageInfo.fromPlatform();
+      final build = int.tryParse(info.buildNumber) ?? 0;
+      final prefs = await SharedPreferences.getInstance();
+      final last = prefs.getInt(_buildKey);
+      if (last == build) return;
+      await prefs.setInt(_buildKey, build);
+      // Versions up to 1.5.0 (8) did not write it down.
+      final before = last ?? (_updatedInPlace(info) ? 8 : build);
+      if (build <= before) return;
+      version = info.version;
+      whatsNew = whatsNewSince(before);
+      stage.value = UpdateStage.updated;
+    } catch (e) {
+      debugPrint('version note skipped: $e');
+    }
+  }
+
+  /// Not a fresh install.
+  static bool _updatedInPlace(PackageInfo info) {
+    final installed = info.installTime, updated = info.updateTime;
+    return installed != null &&
+        updated != null &&
+        updated.difference(installed) > const Duration(minutes: 1);
+  }
+
   // ── Layer 1: Google Play ───────────────────────────────────────────────────
 
+  static final _UpdateObserver _observer = _UpdateObserver();
+  static StreamSubscription<InstallStatus>? _events;
+  static Timer? _poll;
+  static Timer? _leftTimer;
+
+  /// "No thanks" to Play's prompt: not asked again for this version until
+  /// then (it used to ask at every start).
+  static const Duration _askAgainAfter = Duration(days: 3);
+  static const String _laterKey = 'update_later';
+
   /// Returns true if Play is handling an update for this install.
-  static Future<bool> _tryPlayUpdate(BuildContext context) async {
+  static Future<bool> _tryPlayUpdate({bool retry = false}) async {
     try {
       final info = await InAppUpdate.checkForUpdate();
+      // One accepted earlier, before the app was closed.
+      if (_adopt(info.installStatus)) return true;
       if (info.updateAvailability != UpdateAvailability.updateAvailable) {
         return false;
       }
@@ -61,32 +153,195 @@ class UpdateService {
           info.updatePriority >= 4 ||
           (info.clientVersionStalenessDays ?? 0) >= 14;
 
-      if (urgent && info.immediateUpdateAllowed) {
+      if (urgent && info.immediateUpdateAllowed && !_inCall) {
         await InAppUpdate.performImmediateUpdate();
         return true;
       }
-      if (info.flexibleUpdateAllowed) {
-        final result = await InAppUpdate.startFlexibleUpdate();
-        if (result == AppUpdateResult.success && context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              duration: const Duration(days: 1),
-              content: Text('Update downloaded'.tr),
-              action: SnackBarAction(
-                label: 'RESTART'.tr,
-                textColor: Colors.white,
-                onPressed: InAppUpdate.completeFlexibleUpdate,
-              ),
-            ),
-          );
-        }
-        return true;
-      }
-      return false;
+      if (!info.flexibleUpdateAllowed) return false;
+      final code = info.availableVersionCode ?? 0;
+      if (!retry && !urgent && await _saidLater(code)) return true;
+      await _download(code, retry: retry);
+      return true;
     } catch (_) {
       // Not installed from Play (debug build / APK) — fall through.
       return false;
     }
+  }
+
+  /// Play's own "Update" prompt, then the download. Returns when it is
+  /// downloaded, refused or failed.
+  static Future<void> _download(int code, {required bool retry}) async {
+    _events ??= InAppUpdate.installUpdateListener.listen(
+      _onStatus,
+      onError: (_) {},
+    );
+    try {
+      switch (await InAppUpdate.startFlexibleUpdate()) {
+        case AppUpdateResult.success:
+          stage.value = UpdateStage.ready;
+        case AppUpdateResult.userDeniedUpdate:
+          if (retry) stage.value = UpdateStage.none;
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString(
+            _laterKey,
+            '$code:${DateTime.now().millisecondsSinceEpoch}',
+          );
+        case AppUpdateResult.inAppUpdateFailed:
+          _failed(retry);
+      }
+    } catch (e) {
+      debugPrint('update download: $e');
+      _failed(retry);
+    }
+  }
+
+  /// Said only if the user knows an update was under way.
+  static void _failed(bool retry) {
+    if (retry || stage.value == UpdateStage.downloading) {
+      stage.value = UpdateStage.failed;
+    }
+  }
+
+  static Future<bool> _saidLater(int code) async {
+    final prefs = await SharedPreferences.getInstance();
+    final parts = (prefs.getString(_laterKey) ?? '').split(':');
+    if (parts.length != 2 || parts[0] != '$code') return false;
+    final at = int.tryParse(parts[1]) ?? 0;
+    return DateTime.now().millisecondsSinceEpoch - at <
+        _askAgainAfter.inMilliseconds;
+  }
+
+  static void _onStatus(InstallStatus status) {
+    switch (status) {
+      case InstallStatus.pending:
+      case InstallStatus.downloading:
+        stage.value = UpdateStage.downloading;
+      case InstallStatus.downloaded:
+        stage.value = UpdateStage.ready;
+      case InstallStatus.installing:
+        stage.value = UpdateStage.installing;
+      case InstallStatus.failed:
+        stage.value = UpdateStage.failed;
+      case InstallStatus.canceled:
+        stage.value = UpdateStage.none;
+      case InstallStatus.installed:
+      case InstallStatus.unknown:
+        break;
+    }
+  }
+
+  /// Carries on with an update that is already under way.
+  static bool _adopt(InstallStatus status) {
+    final underWay = const {
+      InstallStatus.pending,
+      InstallStatus.downloading,
+      InstallStatus.downloaded,
+      InstallStatus.installing,
+    }.contains(status);
+    if (!underWay) return false;
+    _onStatus(status);
+    if (stage.value == UpdateStage.downloading) _startPolling();
+    return true;
+  }
+
+  /// A download started before the app was closed reports nothing by
+  /// itself: asked about now and then, for up to 20 minutes.
+  static void _startPolling() {
+    _poll?.cancel();
+    _poll = Timer.periodic(const Duration(seconds: 15), (t) async {
+      if (stage.value != UpdateStage.downloading) return t.cancel();
+      if (t.tick > 80) {
+        t.cancel();
+        stage.value = UpdateStage.none;
+        return;
+      }
+      if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        return;
+      }
+      await _refresh();
+    });
+  }
+
+  static Future<void> _refresh() async {
+    try {
+      final status = (await InAppUpdate.checkForUpdate()).installStatus;
+      if (status == InstallStatus.unknown) {
+        stage.value = UpdateStage.none;
+      } else {
+        _onStatus(status);
+      }
+    } catch (_) {}
+  }
+
+  static Future<void> retry() async {
+    if (!await _tryPlayUpdate(retry: true)) stage.value = UpdateStage.failed;
+  }
+
+  static bool get _inCall =>
+      CallSession.instance.active ||
+      CallService.starting ||
+      VoiceRoomService.instance.active ||
+      VoiceRoomService.instance.connecting;
+
+  /// Installs the downloaded update; the app closes and opens again.
+  /// Returns why not, if it can't right now.
+  static String? restart() {
+    if (_inCall) return 'Finish your call first';
+    if (RestoreTask.instance.running) {
+      return 'Wait until your chats are restored';
+    }
+    _install();
+    return null;
+  }
+
+  static void _install() {
+    stage.value = UpdateStage.installing;
+    // Never answers when it works: the app is closed by then.
+    unawaited(
+      InAppUpdate.completeFlexibleUpdate().catchError((Object e) {
+        debugPrint('update install: $e');
+        stage.value = UpdateStage.failed;
+      }),
+    );
+    // Still here: offer it again.
+    Timer(const Duration(seconds: 90), () {
+      if (stage.value == UpdateStage.installing) unawaited(_refresh());
+    });
+  }
+
+  /// The app went to the background with an update ready. Android installs
+  /// it unseen then, but it closes the app: only if nothing is lost by that.
+  static Future<void> _installWhileAway() async {
+    if (stage.value != UpdateStage.ready || !_away) return;
+    final nav = NotificationService.navigatorKey.currentState;
+    // Something is open (a chat, a story being made): it would be gone.
+    if (nav == null || nav.canPop() || TwoPane.active) return;
+    if (_inCall ||
+        RestoreTask.instance.running ||
+        BackupService.instance.autoRunning ||
+        ChatRepository.instance.downloadingAny ||
+        VoicePlayer.instance.state.value.playing ||
+        LiveLocationService.instance.active.value.isNotEmpty) {
+      return;
+    }
+    // The photo picker or camera is open over the app.
+    if (await PipService.isPicking()) return;
+    try {
+      final me = FirebaseAuth.instance.currentUser?.uid;
+      if (me != null) {
+        final pending = await LocalDb.instance.pendingOutgoing(me);
+        if (pending.any((m) => m.extra['sched'] == null)) return;
+      }
+    } catch (_) {
+      return;
+    }
+    if (stage.value == UpdateStage.ready && _away) _install();
+  }
+
+  static bool get _away {
+    final state = WidgetsBinding.instance.lifecycleState;
+    return state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden;
   }
 
   // ── Layer 2: version document ──────────────────────────────────────────────
@@ -255,5 +510,24 @@ class UpdateService {
         ),
       ),
     );
+  }
+}
+
+class _UpdateObserver with WidgetsBindingObserver {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      UpdateService._leftTimer?.cancel();
+      if (UpdateService.stage.value == UpdateStage.installing) {
+        unawaited(UpdateService._refresh());
+      }
+    } else if (state == AppLifecycleState.paused) {
+      UpdateService._leftTimer?.cancel();
+      // Not for a quick look at another app.
+      UpdateService._leftTimer = Timer(
+        const Duration(seconds: 5),
+        UpdateService._installWhileAway,
+      );
+    }
   }
 }

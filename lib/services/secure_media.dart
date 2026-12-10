@@ -152,10 +152,7 @@ class SecureMedia {
       _memory[ref] = hit; // most recently used last
       return SynchronousFuture(hit);
     }
-    return _loading[ref] ??= _load(
-      ref,
-      story,
-    ).whenComplete(() {
+    return _loading[ref] ??= _load(ref, story).whenComplete(() {
       // A block body: an arrow would return the removed Future (this very
       // one), and whenComplete waits for a returned Future, for ever.
       _loading.remove(ref);
@@ -193,8 +190,10 @@ class SecureMedia {
   static void _log(String ref, int attempt, Object e) {
     final what = _clean(e is HttpException ? e.message : '$e');
     final id = _cacheKey(ref).substring(0, 8);
-    debugPrint('SecureMedia: $id try ${attempt + 1} failed: '
-        '${e.runtimeType}: ${what.length > 160 ? what.substring(0, 160) : what}');
+    debugPrint(
+      'SecureMedia: $id try ${attempt + 1} failed: '
+      '${e.runtimeType}: ${what.length > 160 ? what.substring(0, 160) : what}',
+    );
   }
 
   /// Error text without any URL (download tokens) in it.
@@ -541,9 +540,11 @@ class _RetryingSecureImageState extends State<RetryingSecureImage> {
         if (_retry == null) {
           final id = SecureMedia._cacheKey(widget.ref).substring(0, 8);
           final text = SecureMedia._clean('$error');
-          debugPrint('SecureMedia: $id not shown (round ${_attempt + 1}): '
-              '${error.runtimeType}: '
-              '${text.length > 160 ? text.substring(0, 160) : text}');
+          debugPrint(
+            'SecureMedia: $id not shown (round ${_attempt + 1}): '
+            '${error.runtimeType}: '
+            '${text.length > 160 ? text.substring(0, 160) : text}',
+          );
         }
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _failed();

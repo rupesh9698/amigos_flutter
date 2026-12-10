@@ -198,8 +198,8 @@ void main() {
       expect(UsernameService.validate('has space'), isNotNull);
       expect(UsernameService.validate('.dot'), isNotNull);
       expect(UsernameService.validate('a' * 21), isNotNull);
-      expect(UsernameService.validate('Rahul_22'), isNull);
-      expect(UsernameService.normalize(' Rahul_22 '), 'rahul_22');
+      expect(UsernameService.validate('Rupesh_18'), isNull);
+      expect(UsernameService.normalize(' Rupesh_18 '), 'rupesh_18');
     });
 
     test('old display names become sensible suggestions', () {

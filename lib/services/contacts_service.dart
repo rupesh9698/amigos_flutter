@@ -1,13 +1,16 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_contacts/flutter_contacts.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/user_model.dart';
+import 'contact_names.dart';
 import 'user_cache.dart';
 import 'username_service.dart';
 
@@ -17,7 +20,9 @@ enum ContactsAccess { granted, notAsked, denied, blocked }
 ///
 /// Phone numbers never leave the device in readable form: each is turned
 /// into a one-way fingerprint and only fingerprints are compared with the
-/// ones on user profiles. Nothing about the address book is uploaded.
+/// ones on user profiles. Nothing about the address book is uploaded. The
+/// names people have in it are used in the app (see [ContactNames]) and
+/// stay on this phone too.
 class ContactsService {
   ContactsService._();
   static final ContactsService instance = ContactsService._();
@@ -43,7 +48,10 @@ class ContactsService {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('contacts_asked', true);
     final status = await Permission.contacts.request();
-    if (status.isGranted || status.isLimited) return ContactsAccess.granted;
+    if (status.isGranted || status.isLimited) {
+      unawaited(sync());
+      return ContactsAccess.granted;
+    }
     return status.isPermanentlyDenied
         ? ContactsAccess.blocked
         : ContactsAccess.denied;
@@ -51,7 +59,7 @@ class ContactsService {
 
   /// Country calling code of the signed-in user (e.g. `+91`), used to
   /// complete contact numbers saved without one.
-  String? _myCountryCode(int nationalLength) {
+  static String? _myCountryCode(int nationalLength) {
     final mine = FirebaseAuth.instance.currentUser?.phoneNumber;
     if (mine == null || !mine.startsWith('+')) return null;
     final digits = mine.substring(1);
@@ -82,6 +90,161 @@ class ContactsService {
     return null;
   }
 
+  /// How long local numbers are here.
+  static const int _nationalLength = 10;
+
+  /// A number as someone wrote it, in international form (null: no phone
+  /// number).
+  static String? international(String raw) =>
+      toE164(raw, _myCountryCode(_nationalLength), _nationalLength);
+
+  // ── The address book ───────────────────────────────────────────────────────
+
+  AppLifecycleListener? _lifecycle;
+  StreamSubscription<void>? _bookChanges;
+  Timer? _syncSoon;
+  bool _syncing = false;
+  bool _syncAgain = false;
+
+  /// Someone is signed in: their contacts' names are used from now on.
+  /// The address book is read once, a moment after the app has started,
+  /// and again only when it changes.
+  Future<void> start(String uid) async {
+    await ContactNames.load(uid);
+    // Back from the phone's settings, contacts may be allowed now.
+    _lifecycle ??= AppLifecycleListener(
+      onResume: () {
+        if (!ContactNames.hasBook) _later(const Duration(seconds: 1));
+      },
+    );
+    _later(const Duration(seconds: 3));
+  }
+
+  void stop() {
+    _syncSoon?.cancel();
+    _bookChanges?.cancel();
+    _bookChanges = null;
+    _lifecycle?.dispose();
+    _lifecycle = null;
+    ContactNames.reset();
+  }
+
+  void _later(Duration wait) {
+    _syncSoon?.cancel();
+    _syncSoon = Timer(wait, () => unawaited(sync()));
+  }
+
+  /// Reads the address book for the names people go by in the app.
+  Future<void> sync() async {
+    if (_syncing) {
+      _syncAgain = true;
+      return;
+    }
+    _syncing = true;
+    try {
+      final uid = FirebaseAuth.instance.currentUser?.uid;
+      if (uid == null) return;
+      if (await access() != ContactsAccess.granted) {
+        ContactNames.useBook(null);
+        return;
+      }
+      // The phone reports a change several times over (accounts syncing).
+      _bookChanges ??= FlutterContacts.onDatabaseChange.listen(
+        (_) => _later(const Duration(seconds: 4)),
+        onError: (Object _) {},
+      );
+      await _readBook();
+    } catch (e) {
+      debugPrint('contacts not read: $e');
+    } finally {
+      _syncing = false;
+      if (_syncAgain) {
+        _syncAgain = false;
+        _later(const Duration(seconds: 1));
+      }
+    }
+  }
+
+  /// The whole address book, as fingerprint → name.
+  Future<Map<String, String>> _readBook() async {
+    final uid = _uid;
+    final contacts = await FlutterContacts.getAll(
+      properties: {ContactProperty.phone},
+    );
+    final numbers = <(String, String)>[
+      for (final contact in contacts)
+        for (final phone in contact.phones) ...[
+          (contact.displayName ?? '', phone.normalizedNumber ?? ''),
+          (contact.displayName ?? '', phone.number),
+        ],
+    ];
+    // Away from the screen's own thread: there can be thousands.
+    final book = await compute(fingerprintBook, (
+      numbers,
+      _myCountryCode(_nationalLength),
+      _nationalLength,
+    ));
+    if (FirebaseAuth.instance.currentUser?.uid == uid) {
+      ContactNames.useBook({
+        for (final e in book.entries)
+          if (_isName(e.value)) e.key: e.value,
+      });
+    }
+    return book;
+  }
+
+  /// Not just a number saved without a name.
+  static bool _isName(String name) =>
+      name.isNotEmpty && !RegExp(r'^[\d\s+()\-.]+$').hasMatch(name);
+
+  /// (contact name, number) pairs as fingerprint → name; the first name
+  /// wins if a number is saved twice.
+  @visibleForTesting
+  static Map<String, String> fingerprintBook(
+    (List<(String, String)>, String?, int) book,
+  ) {
+    final (numbers, countryCode, nationalLength) = book;
+    final out = <String, String>{};
+    for (final (name, number) in numbers) {
+      final e164 = toE164(number, countryCode, nationalLength);
+      if (e164 == null) continue;
+      out.putIfAbsent(UsernameService.phoneHash(e164), () => name.trim());
+    }
+    return out;
+  }
+
+  // ── People on Amigos ───────────────────────────────────────────────────────
+
+  final Map<String, (String?, DateTime)> _byNumber = {};
+
+  /// Who on Amigos has this number (international form), or null. Throws
+  /// when it could not be looked up.
+  Future<UserModel?> userWithNumber(String e164) async {
+    final known = _byNumber[e164];
+    if (known != null &&
+        DateTime.now().difference(known.$2) < const Duration(minutes: 10)) {
+      final uid = known.$1;
+      return uid == null ? null : UserCache.instance.get(uid);
+    }
+    final snap = await FirebaseFirestore.instance
+        .collection('users')
+        .where('phoneHash', isEqualTo: UsernameService.phoneHash(e164))
+        .limit(1)
+        .get(const GetOptions(source: Source.server))
+        .timeout(const Duration(seconds: 10));
+    final doc = snap.docs.firstOrNull;
+    final user = doc == null ? null : UserModel.fromMap(doc.data(), doc.id);
+    if (user != null) UserCache.instance.put(user);
+    // Set up half way: not on Amigos yet.
+    final found = user != null && user.profileName.isNotEmpty ? user : null;
+    _byNumber[e164] = (found?.uid, DateTime.now());
+    return found;
+  }
+
+  /// The name this number has in the contacts, if any.
+  static String? contactName(String e164) =>
+      ContactNames.ofHash(UsernameService.phoneHash(e164));
+
   /// People from the address book who use Amigos (never includes yourself).
   /// Results are cached for a while; pass [refresh] to look again now.
   Future<List<UserModel>> friendsOnAmigos({bool refresh = false}) async {
@@ -111,23 +274,7 @@ class ContactsService {
   }
 
   Future<List<String>> _match() async {
-    final contacts = await FlutterContacts.getAll(
-      properties: {ContactProperty.phone},
-    );
-
-    // The user's own number tells us how long local numbers are here.
-    const nationalLength = 10;
-    final countryCode = _myCountryCode(nationalLength);
-
-    final hashes = <String>{};
-    for (final contact in contacts) {
-      for (final phone in contact.phones) {
-        final e164 =
-            toE164(phone.normalizedNumber ?? '', countryCode, nationalLength) ??
-            toE164(phone.number, countryCode, nationalLength);
-        if (e164 != null) hashes.add(UsernameService.phoneHash(e164));
-      }
-    }
+    final hashes = (await _readBook()).keys;
     if (hashes.isEmpty) return [];
 
     final db = FirebaseFirestore.instance;

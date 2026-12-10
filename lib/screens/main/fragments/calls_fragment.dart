@@ -11,6 +11,7 @@ import '../../../config/app_colors.dart';
 import '../../../config/app_routes.dart';
 import '../../../models/call_model.dart';
 import '../../../services/call_log.dart';
+import '../../../services/contact_names.dart';
 import '../../../services/call_service.dart';
 import '../../../services/firestore_service.dart';
 import '../../../services/permission_service.dart';
@@ -34,6 +35,7 @@ class CallsFragmentState extends State<CallsFragment> {
   void initState() {
     super.initState();
     CallLog.changes.addListener(_load);
+    ContactNames.revision.addListener(_rename);
     _load();
     _listenLinks();
   }
@@ -41,6 +43,7 @@ class CallsFragmentState extends State<CallsFragment> {
   @override
   void dispose() {
     CallLog.changes.removeListener(_load);
+    ContactNames.revision.removeListener(_rename);
     _linksSub?.cancel();
     super.dispose();
   }
@@ -50,6 +53,14 @@ class CallsFragmentState extends State<CallsFragment> {
     if (!mounted) return;
     setState(() => _entries = entries);
     for (final e in entries) {
+      _resolve(e);
+    }
+  }
+
+  /// Someone's name in the contacts changed.
+  void _rename() {
+    _who.clear();
+    for (final e in _entries ?? const <CallLogEntry>[]) {
       _resolve(e);
     }
   }

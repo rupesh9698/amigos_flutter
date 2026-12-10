@@ -416,12 +416,14 @@ class FirestoreService {
     required String chatId,
     required String userId,
   }) async {
+    // The history lives on this phone: removing the chat clears it here.
+    // First: offline the write below waits, and a history left behind came
+    // back with the next backup.
+    await ChatRepository.instance.clearConversation(chatId);
     await _db.collection('chats').doc(chatId).update({
       'hiddenFor': FieldValue.arrayUnion([userId]),
       'unreadCount.$userId': 0,
     });
-    // The history lives on this phone — removing the chat clears it here.
-    await ChatRepository.instance.clearConversation(chatId);
   }
 
   // ─── Groups ───────────────────────────────────────────────────────────────
@@ -583,6 +585,9 @@ class FirestoreService {
   }) async {
     await _db.collection('groups').doc(groupId).update({
       'admins': FieldValue.arrayUnion([memberUid]),
+      'adminEvents': FieldValue.arrayUnion([
+        _groupEvent('admin', memberUid, _myUid),
+      ]),
     });
   }
 
@@ -593,6 +598,9 @@ class FirestoreService {
   }) async {
     await _db.collection('groups').doc(groupId).update({
       'admins': FieldValue.arrayRemove([memberUid]),
+      'adminEvents': FieldValue.arrayUnion([
+        _groupEvent('unadmin', memberUid, _myUid),
+      ]),
     });
   }
 
@@ -647,6 +655,11 @@ class FirestoreService {
           if (a != userId) a,
         if (newAdmin != null && !group.admins.contains(newAdmin)) newAdmin,
       ];
+      if (newAdmin != null && !group.admins.contains(newAdmin)) {
+        updates['adminEvents'] = FieldValue.arrayUnion([
+          _groupEvent('admin', newAdmin, userId),
+        ]);
+      }
     }
     await _db.collection('groups').doc(group.id).update(updates);
     try {

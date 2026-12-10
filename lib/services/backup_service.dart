@@ -96,9 +96,12 @@ class BackupService {
     return ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
   }
 
+  bool autoRunning = false;
+
   /// Daily background backup, if the user switched it on and a Google
   /// account is already connected (never prompts).
   Future<void> autoBackupIfDue() async {
+    autoRunning = true;
     try {
       if (!await autoBackupEnabled()) return;
       final last = await lastBackupAt();
@@ -114,6 +117,8 @@ class BackupService {
       await backupToDrive();
     } catch (e) {
       debugPrint('auto backup skipped: $e');
+    } finally {
+      autoRunning = false;
     }
   }
 
@@ -127,35 +132,39 @@ class BackupService {
   Future<void> backupToPhone() async {
     final built = await _buildFile();
     try {
-      final dbDir = await AppFolders.databases();
-      final day = DateTime.now().toIso8601String().substring(0, 10);
-      await built.file.copy(p.join(dbDir.path, 'amigos-backup-$day.amgbk'));
-      await built.file.copy(p.join(dbDir.path, _localName));
-      final dated =
-          dbDir
-              .listSync()
-              .whereType<File>()
-              .where((f) => p.basename(f.path).startsWith('amigos-backup-'))
-              .toList()
-            ..sort((a, b) => b.path.compareTo(a.path));
-      for (final old in dated.skip(_keepDays)) {
-        await old.delete();
-      }
-
-      final settings = utf8.encode(
-        jsonEncode({'uid': _uid, 'settings': AppSettings.instance.exportMap()}),
-      );
-      final sealed = await aesSealInBackground(
-        Uint8List.fromList(settings),
-        _accountKey(),
-      );
-      final backups = await AppFolders.backups();
-      await File(
-        p.join(backups.path, 'settings.amgbk'),
-      ).writeAsBytes(sealed, flush: true);
+      await _keepOnPhone(built.file);
     } finally {
       _tryDelete(built.file);
     }
+  }
+
+  Future<void> _keepOnPhone(File backup) async {
+    final dbDir = await AppFolders.databases();
+    final day = DateTime.now().toIso8601String().substring(0, 10);
+    await backup.copy(p.join(dbDir.path, 'amigos-backup-$day.amgbk'));
+    await backup.copy(p.join(dbDir.path, _localName));
+    final dated =
+        dbDir
+            .listSync()
+            .whereType<File>()
+            .where((f) => p.basename(f.path).startsWith('amigos-backup-'))
+            .toList()
+          ..sort((a, b) => b.path.compareTo(a.path));
+    for (final old in dated.skip(_keepDays)) {
+      await old.delete();
+    }
+
+    final settings = utf8.encode(
+      jsonEncode({'uid': _uid, 'settings': AppSettings.instance.exportMap()}),
+    );
+    final sealed = await aesSealInBackground(
+      Uint8List.fromList(settings),
+      _accountKey(),
+    );
+    final backups = await AppFolders.backups();
+    await File(
+      p.join(backups.path, 'settings.amgbk'),
+    ).writeAsBytes(sealed, flush: true);
   }
 
   /// The latest backup kept on this phone, if there is one for this account
@@ -470,6 +479,15 @@ class BackupService {
           'locked': built.locked ? '1' : '0',
         },
       );
+
+      // "Restore from this phone" must not bring back an older day.
+      if (include.contains('chats')) {
+        try {
+          await _keepOnPhone(built.file);
+        } catch (e) {
+          debugPrint('backup on the phone failed: $e');
+        }
+      }
 
       final media = await _syncMediaToDrive(token, include, onStatus);
 
@@ -1045,6 +1063,8 @@ class BackupService {
       'convMeta': meta,
       // Ignored by app versions before 1.5.0.
       if (calls.isNotEmpty) 'calls': calls,
+      // Ignored by app versions before 1.5.1.
+      'clearedGroups': AppSettings.instance.clearedGroups,
       if (parts.contains('settings'))
         'settings': AppSettings.instance.exportMap(),
     };
@@ -1190,6 +1210,20 @@ class BackupService {
         Map<String, dynamic>.from(savedSettings),
       );
     }
+
+    // Groups deleted from the chat list.
+    final oldest = <String, int>{};
+    for (final row in rows) {
+      final id = row['conv_id'], ts = row['ts'];
+      if ((row['is_group'] ?? 0) == 0 || id is! String || ts is! int) continue;
+      if (ts < (oldest[id] ?? ts + 1)) oldest[id] = ts;
+    }
+    final cleared = data['clearedGroups'];
+    await AppSettings.instance.restoreCleared({
+      if (cleared is Map)
+        for (final e in cleared.entries)
+          if (e.value is num) '${e.key}': (e.value as num).toInt(),
+    }, oldest);
 
     // A chat the user had deleted is only hidden on the server side
     // (`hiddenFor`). Restoring its messages must bring it back into the list.

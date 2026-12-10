@@ -9,6 +9,8 @@ import '../../../config/app_routes.dart';
 import '../../../models/user_model.dart';
 import '../../../models/friend_request_model.dart';
 import '../../../services/firestore_service.dart';
+import '../../../services/invite.dart';
+import '../../../widgets/common/phone_number.dart';
 import '../../../widgets/common/user_list_tile.dart';
 
 class UsersFragment extends StatefulWidget {
@@ -158,7 +160,7 @@ class _UsersFragmentState extends State<UsersFragment> {
             onChanged: (val) =>
                 setState(() => _searchQuery = val.toLowerCase()),
             decoration: InputDecoration(
-              hintText: 'Search by username'.tr,
+              hintText: 'Search by username or number'.tr,
               prefixIcon: Icon(Icons.search, color: AppColors.textSecondary),
               suffixIcon: _searchQuery.isNotEmpty
                   ? IconButton(
@@ -318,6 +320,19 @@ class _UsersFragmentState extends State<UsersFragment> {
                                       fontSize: 13,
                                     ),
                                   ),
+                                ),
+                              ],
+                            );
+                          }
+
+                          // A whole phone number: whoever has it.
+                          final number = Invite.numberIn(_searchQuery);
+                          if (number != null) {
+                            return ListView(
+                              children: [
+                                NumberSearchResult(
+                                  key: ValueKey(number),
+                                  number: number,
                                 ),
                               ],
                             );

@@ -2,6 +2,7 @@ package com.chat.amigos;
 
 import android.app.PictureInPictureParams;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Rational;
@@ -21,6 +22,18 @@ public class MainActivity extends FlutterFragmentActivity {
     /** Picture-in-picture only for video calls: a voice call has nothing to show. */
     public static boolean pipAllowed = false;
 
+    /** The ongoing-call notification (PipService.showCallNotification). */
+    private static final int CALL_NOTIFICATION = 99999;
+
+    private MethodChannel channel;
+
+    /**
+     * A screen of another app is open for a result (photo picker, camera…):
+     * the call must not shrink into picture-in-picture for that, and an app
+     * update must not be installed.
+     */
+    private boolean waitingForResult = false;
+
     /** Reads the sign-in code from the SMS (see SmsCodeReader). */
     private final SmsCodeReader smsReader = new SmsCodeReader(this);
 
@@ -36,7 +49,7 @@ public class MainActivity extends FlutterFragmentActivity {
     public void configureFlutterEngine(@NonNull FlutterEngine flutterEngine) {
         super.configureFlutterEngine(flutterEngine);
 
-        MethodChannel channel =
+        channel =
                 new MethodChannel(flutterEngine.getDartExecutor().getBinaryMessenger(), CHANNEL);
         channel.setMethodCallHandler((call, result) -> {
                     switch (call.method) {
@@ -65,15 +78,7 @@ public class MainActivity extends FlutterFragmentActivity {
                                 isCallActive = Boolean.TRUE.equals(call.arguments);
                                 pipAllowed = isCallActive;
                             }
-                            // Android 12+: a video call goes into picture-in-picture
-                            // smoothly with the home gesture.
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                setPictureInPictureParams(new PictureInPictureParams.Builder()
-                                        .setAspectRatio(new Rational(9, 16))
-                                        .setAutoEnterEnabled(pipAllowed)
-                                        .setSeamlessResizeEnabled(true)
-                                        .build());
-                            }
+                            updateAutoPip();
                             result.success(null);
                         }
                         case "startCallService" -> {
@@ -155,6 +160,10 @@ public class MainActivity extends FlutterFragmentActivity {
                             CallRingtone.stop();
                             result.success(null);
                         }
+                        case "messageAlert" -> {
+                            CallMessageAlert.play(this);
+                            result.success(null);
+                        }
                         case "refreshBluetooth" ->
                                 result.success(BluetoothAudioFix.refresh(this));
                         case "audioOutputs" -> result.success(CallAudio.list(this));
@@ -173,6 +182,12 @@ public class MainActivity extends FlutterFragmentActivity {
                             }
                             result.success(null);
                         }
+                        case "isPicking" -> result.success(waitingForResult);
+                        case "isPhoneLocked" -> {
+                            android.app.KeyguardManager keyguard =
+                                    getSystemService(android.app.KeyguardManager.class);
+                            result.success(keyguard != null && keyguard.isKeyguardLocked());
+                        }
                         case "moveToBackground" -> {
                             moveTaskToBack(true);
                             result.success(null);
@@ -182,10 +197,66 @@ public class MainActivity extends FlutterFragmentActivity {
                 });
     }
 
+    /** Android 12+: a video call shrinks smoothly with the home gesture. */
+    private void updateAutoPip() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
+        try {
+            setPictureInPictureParams(new PictureInPictureParams.Builder()
+                    .setAspectRatio(new Rational(9, 16))
+                    .setAutoEnterEnabled(pipAllowed && !waitingForResult)
+                    .setSeamlessResizeEnabled(true)
+                    .build());
+        } catch (IllegalStateException ignored) {
+            // Picture-in-picture is switched off for the app.
+        }
+    }
+
+    // The call's small window: Flutter shows the call full screen when the
+    // window's own full-screen button was used, and keeps it small when the
+    // app was opened some other way (its icon, a notification, a link).
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean inPip, @NonNull Configuration config) {
+        super.onPictureInPictureModeChanged(inPip, config);
+        tellFlutter("pipChanged", inPip);
+    }
+
+    @Override
+    protected void onNewIntent(@NonNull Intent intent) {
+        // Before super: plugins handle a tapped notification there.
+        boolean call = intent.getIntExtra("notificationId", 0) == CALL_NOTIFICATION;
+        tellFlutter(call ? "callOpened" : "appOpened", null);
+        super.onNewIntent(intent);
+    }
+
+    private void tellFlutter(String event, @Nullable Object value) {
+        if (channel != null) channel.invokeMethod(event, value);
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void startActivityForResult(@NonNull Intent intent, int requestCode,
+            @Nullable Bundle options) {
+        if (requestCode >= 0) {
+            waitingForResult = true;
+            if (pipAllowed) updateAutoPip();
+        }
+        super.startActivityForResult(intent, requestCode, options);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (waitingForResult) {
+            waitingForResult = false;
+            if (pipAllowed) updateAutoPip();
+        }
+    }
+
     @Override
     public void onUserLeaveHint() {
         super.onUserLeaveHint();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && pipAllowed) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && pipAllowed && !waitingForResult) {
             PictureInPictureParams params = new PictureInPictureParams.Builder().setAspectRatio(new Rational(9, 16))
                     .build();
             enterPictureInPictureMode(params);

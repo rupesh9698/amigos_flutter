@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "website",
+      "runtimeExecutable": "firebase.cmd",
+      "runtimeArgs": ["serve", "--only", "hosting", "--port", "5000"],
+      "port": 5000
+    },
+    {
+      "name": "website-static",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["C:/Users/Rupesh/AppData/Local/Temp/claude/s/047259832676/scratchpad/serve-site.js", "E:/Projects/amigos/hosting/public", "5055"],
+      "port": 5055
+    }
+  ]
+}

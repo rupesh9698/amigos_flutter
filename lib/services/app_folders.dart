@@ -1,7 +1,7 @@
 import 'dart:io';
 
+import 'package:amigos_native/amigos_native.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -24,7 +24,6 @@ import 'package:path_provider/path_provider.dart';
 class AppFolders {
   AppFolders._();
 
-  static const MethodChannel _channel = MethodChannel('amigos/pip');
   static Directory? _root;
 
   static Future<Directory> root() async {
@@ -32,12 +31,12 @@ class AppFolders {
     if (cached != null) return cached;
     Directory? base;
     if (Platform.isAndroid) {
-      try {
-        final path = await _channel.invokeMethod<String>('mediaDir');
-        if (path != null && path.isNotEmpty) base = Directory(path);
-      } catch (e) {
-        debugPrint('media folder unavailable: $e');
-      }
+      // Asked of a plugin, which also runs behind a notification with the
+      // app closed. (The activity used to be asked; with no activity there,
+      // photos were saved in the app's private folder, where the opened app
+      // never looked: "Photo not available".)
+      final path = await AmigosNative.mediaDir();
+      if (path != null && path.isNotEmpty) base = Directory(path);
     }
     base ??= await getApplicationDocumentsDirectory();
     final dir = Directory(p.join(base.path, 'Amigos'));
@@ -51,6 +50,43 @@ class AppFolders {
         ..createSync(recursive: true);
     }
     return _root = dir;
+  }
+
+  static Future<void>? _rescue;
+
+  /// Moves media that earlier versions saved in the app's private folder
+  /// (see [root]) to where it belongs, so those messages show again.
+  static Future<void> rescueMisplaced() => _rescue ??= _rescueMisplaced();
+
+  static Future<void> _rescueMisplaced() async {
+    if (!Platform.isAndroid) return;
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final wrong = Directory(p.join(docs.path, 'Amigos', 'Media'));
+      final right = await media();
+      if (!await wrong.exists() || p.equals(wrong.path, right.path)) return;
+      await for (final e in wrong.list(recursive: true, followLinks: false)) {
+        if (e is! File || e.path.endsWith('.part')) continue;
+        if (p.basename(e.path) == '.nomedia') continue;
+        try {
+          final target = File(
+            p.join(right.path, p.relative(e.path, from: wrong.path)),
+          );
+          // Never over another file.
+          if (await target.exists()) continue;
+          await target.parent.create(recursive: true);
+          // Another volume, so it is copied; under a temporary name until
+          // it is all there.
+          final tmp = await e.copy('${target.path}.part');
+          await tmp.rename(target.path);
+          await e.delete();
+        } catch (err) {
+          debugPrint('could not move a media file: $err');
+        }
+      }
+    } catch (e) {
+      debugPrint('media rescue failed: $e');
+    }
   }
 
   static Future<Directory> _sub(String name, {bool hidden = false}) async {

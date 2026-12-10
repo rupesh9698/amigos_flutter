@@ -52,7 +52,12 @@
     <uses-feature android:name="android.hardware.screen.portrait" android:required="false"/>
     <uses-feature android:name="android.hardware.screen.landscape" android:required="false"/>
 
+    <!-- allowBackup off: Android's own backup put an old copy of the chats
+         (deleted ones too) back on a reinstall, and kept them unencrypted.
+         The app has its own chat backup. -->
     <application
+        android:allowBackup="false"
+        tools:replace="android:allowBackup"
         android:label="Amigos"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">

@@ -11,6 +11,8 @@ import '../../config/app_routes.dart';
 import '../../models/message_model.dart';
 import '../../services/chat_repository.dart';
 import '../../services/firestore_service.dart';
+import '../../services/invite.dart';
+import '../../widgets/common/phone_number.dart';
 import '../../services/user_cache.dart';
 import '../../widgets/common/animations.dart';
 
@@ -121,8 +123,13 @@ class _GlobalSearchScreenState extends State<GlobalSearchScreen> {
     );
   }
 
+  Widget _numberResult(String number) =>
+      NumberSearchResult(key: ValueKey(number), number: number);
+
   @override
   Widget build(BuildContext context) {
+    // A whole phone number: whoever has it, on Amigos or not.
+    final number = Invite.numberIn(_query);
     return Scaffold(
       appBar: AppBar(
         titleSpacing: 0,
@@ -159,6 +166,8 @@ class _GlobalSearchScreenState extends State<GlobalSearchScreen> {
               title: 'Search your messages'.tr,
               message: 'Find anything said in any chat on this phone.'.tr,
             )
+          : _results.isEmpty && number != null
+          ? ListView(children: [_numberResult(number)])
           : _results.isEmpty
           ? EmptyState(
               icon: Icons.search_off_rounded,
@@ -167,10 +176,11 @@ class _GlobalSearchScreenState extends State<GlobalSearchScreen> {
             )
           : ListView.separated(
               padding: const EdgeInsets.symmetric(vertical: 8),
-              itemCount: _results.length,
+              itemCount: _results.length + (number == null ? 0 : 1),
               separatorBuilder: (_, _) => const SizedBox.shrink(),
-              itemBuilder: (context, i) {
-                final m = _results[i];
+              itemBuilder: (context, row) {
+                if (number != null && row == 0) return _numberResult(number);
+                final m = _results[number == null ? row : row - 1];
                 return ListCard(
                   child: ListTile(
                     tileColor: AppColors.surface,

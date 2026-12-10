@@ -131,7 +131,7 @@ class _UsernameFieldState extends State<UsernameField> {
             return null;
           },
           decoration: InputDecoration(
-            hintText: 'e.g. rahul_22'.tr,
+            hintText: 'e.g. rupesh_18'.tr,
             prefixIcon: const Icon(Icons.alternate_email_rounded),
             suffixIcon: suffix,
             errorText: widget.forcedError,

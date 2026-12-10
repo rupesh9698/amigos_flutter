@@ -478,6 +478,36 @@ class AppSettings extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// From a backup: the groups deleted from the chat list by then
+  /// ([cleared]) stay deleted. Those it has messages of from before they
+  /// were deleted here ([oldest]: group → time of its oldest message) are
+  /// being brought back.
+  Future<void> restoreCleared(
+    Map<String, int> cleared,
+    Map<String, int> oldest,
+  ) async {
+    clearedGroups = mergeCleared(clearedGroups, cleared, oldest);
+    await _prefs.setString('clearedGroups_$_uid', jsonEncode(clearedGroups));
+    notifyListeners();
+  }
+
+  @visibleForTesting
+  static Map<String, int> mergeCleared(
+    Map<String, int> here,
+    Map<String, int> backup,
+    Map<String, int> oldest,
+  ) {
+    final all = {...here};
+    backup.forEach((id, at) {
+      if (at > (all[id] ?? 0)) all[id] = at;
+    });
+    all.removeWhere((id, at) {
+      final first = oldest[id];
+      return first != null && first <= at;
+    });
+    return all;
+  }
+
   Future<void> setCloseFriends(Set<String> uids) async {
     closeFriends = {...uids};
     await _saveSet('closeFriends', closeFriends);

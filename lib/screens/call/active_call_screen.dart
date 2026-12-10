@@ -13,19 +13,30 @@ import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/services.dart';
+import 'package:cloud_firestore/cloud_firestore.dart'
+    show DocumentSnapshot, FirebaseFirestore;
+import 'package:firebase_auth/firebase_auth.dart' show FirebaseAuth;
 import 'package:livekit_client/livekit_client.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import '../../config/app_colors.dart';
-import '../../config/app_routes.dart';
+import '../../config/system_bars.dart';
 import '../../models/call_model.dart';
 import '../../models/user_model.dart';
 import '../../services/call_service.dart';
+import '../../services/call_session.dart';
+import '../../services/contact_names.dart';
 import '../../services/pip_service.dart';
+import '../../services/chat_repository.dart';
+import '../../services/live_query.dart';
+import '../../services/notification_service.dart';
+import '../../widgets/call/call_message_banner.dart';
 import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:livekit_client/livekit_client.dart' hide ConnectionState;
 
 import '../../services/voice_room_service.dart';
 
+/// A call in progress. Shown by [CallSession], never pushed as a page: the
+/// call carries on here while the user is elsewhere in the app.
 class ActiveCallScreen extends StatefulWidget {
   final CallModel call;
   final UserModel? otherUser; // null for group calls
@@ -136,8 +147,189 @@ class ActiveCallScreenState extends State<ActiveCallScreen>
     WidgetsBinding.instance.addObserver(this);
     WakelockPlus.enable();
     SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+    CallSession.instance.addListener(_onSession);
     _connectToRoom();
     _watchCallStatus();
+    _watchChat();
+  }
+
+  // ── The chat of the people on the call ───────────────────────────────────
+
+  /// As a message's push would say it: where the chat button goes. Null
+  /// for a call with no chat (a call link).
+  late final Map<String, dynamic>? _chat = _chatOfCall();
+
+  /// Messages in it the user has not seen.
+  int _unread = 0;
+  StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _unreadSub;
+
+  Map<String, dynamic>? _chatOfCall() {
+    final call = widget.call;
+    final me = FirebaseAuth.instance.currentUser?.uid;
+    if (me == null || call.isLink) return null;
+    if (call.isGroup) {
+      final group = call.groupId ?? '';
+      if (group.isEmpty) return null;
+      return {'type': 'groupMessage', 'groupId': group};
+    }
+    final peer =
+        widget.otherUser?.uid ??
+        (call.callerId == me ? call.receiverId : call.callerId) ??
+        '';
+    if (peer.isEmpty) return null;
+    return {
+      'type': 'message',
+      'chatId': ChatRepository.chatIdFor(me, peer),
+      'fromUserId': peer,
+    };
+  }
+
+  void _watchChat() {
+    final chat = _chat;
+    final me = FirebaseAuth.instance.currentUser?.uid;
+    if (chat == null || me == null) return;
+    final group = chat['groupId'];
+    _unreadSub = FirebaseFirestore.instance
+        .collection(group != null ? 'groups' : 'chats')
+        .doc((group ?? chat['chatId']) as String)
+        .live()
+        .listen((doc) {
+          final counts = doc.data()?['unreadCount'];
+          final mine = counts is Map ? counts[me] : null;
+          final unread = mine is num ? mine.toInt() : 0;
+          if (mounted && unread != _unread) setState(() => _unread = unread);
+        }, onError: (Object _) {});
+  }
+
+  void _openChat() {
+    final chat = _chat;
+    if (chat != null) unawaited(NotificationService.instance.openChat(chat));
+  }
+
+  // ── Minimized ─────────────────────────────────────────────────────────────
+
+  bool _showing = true;
+
+  /// The call was minimized into the app, or opened again.
+  void _onSession() {
+    final showing = CallSession.instance.showing;
+    if (showing == _showing || !mounted) return;
+    super.setState(() => _showing = showing);
+    // Only the call itself is upright-only, not the rest of the app.
+    SystemChrome.setPreferredOrientations(
+      showing ? [DeviceOrientation.portraitUp] : DeviceOrientation.values,
+    );
+  }
+
+  /// The call bar and the small window show the same state as this screen.
+  @override
+  void setState(VoidCallback fn) {
+    super.setState(fn);
+    CallSession.instance.changed();
+  }
+
+  bool get isVideo => widget.call.type == CallType.video;
+  bool get isMuted => _isMuted;
+
+  /// Who the call is with.
+  String get title => widget.call.isGroup
+      ? (widget.groupName ?? 'Group Call'.tr)
+      : (widget.otherUser?.name ?? widget.groupName ?? '');
+
+  /// How long the call has run, or what it is waiting for.
+  String get statusLabel => _connectFailed
+      ? 'Could not connect'.tr
+      : _peerGoneSince != null || _isReconnecting
+      ? 'Reconnecting...'.tr
+      : _isConnecting
+      ? (_joined && widget.call.isGroup
+            ? 'Waiting for others...'.tr
+            : 'Connecting...'.tr)
+      : _formatDuration(_durationSeconds);
+
+  /// The call in a small window over the app: the other side's picture and,
+  /// in the [corner], the small view of the call screen.
+  Widget buildSmallPicture({Alignment corner = Alignment.bottomRight}) {
+    final track = widget.call.isGroup
+        ? (_presenterTrack ??
+              _participantVideos.values.whereType<VideoTrack>().firstOrNull)
+        : _bigTrack;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (track == null)
+          ColoredBox(
+            color: AppColors.callPanel,
+            child: Center(
+              child: AppAvatar(
+                imageUrl: widget.call.isGroup
+                    ? widget.groupImage
+                    : widget.otherUser?.profilePic,
+                name: title,
+                radius: 28,
+              ),
+            ),
+          )
+        else
+          IgnorePointer(
+            child: VideoTrackRenderer(
+              track,
+              key: ValueKey('mini-${track.hashCode}'),
+              fit: _presenterTrack != null || (_remoteIsScreen && !_swapped)
+                  ? VideoViewFit.contain
+                  : VideoViewFit.cover,
+            ),
+          ),
+        ?_buildPipCorner(corner),
+      ],
+    );
+  }
+
+  /// The app is drawn in the picture-in-picture window. ([_isInPipMode] is
+  /// also set with the notification shade down, or on the way out.)
+  bool _isSmallWindow(BuildContext context) {
+    final view = View.of(context);
+    return view.physicalSize.width < view.display.size.width * 0.9;
+  }
+
+  /// The small view inside a small window: a third of its width and of its
+  /// height (so a ninth of its size), however big the window is made.
+  Widget? _buildPipCorner(Alignment corner) {
+    final track = _smallWindowTrack;
+    if (track == null || !isVideo) return null;
+    // My camera is off: an empty box would only hide the other person.
+    if (identical(track, _localVideoTrack) &&
+        (_isCameraOff || _videoPausedForNetwork)) {
+      return null;
+    }
+    return IgnorePointer(
+      child: Padding(
+        padding: const EdgeInsets.all(6),
+        child: LayoutBuilder(
+          builder: (context, box) => Align(
+            alignment: corner,
+            child: Container(
+              width: (box.maxWidth + 12) / 3,
+              height: (box.maxHeight + 12) / 3,
+              decoration: BoxDecoration(
+                color: Colors.black,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              foregroundDecoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.white38),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: VideoTrackRenderer(
+                track,
+                key: ValueKey('corner-${track.hashCode}'),
+                fit: VideoViewFit.cover,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -891,7 +1083,7 @@ class ActiveCallScreenState extends State<ActiveCallScreen>
       }
       final video = widget.call.isGroup ? camera : (screen ?? camera);
       newVideos[uid] = video;
-      newNames[uid] = participant.name ?? uid;
+      newNames[uid] = ContactNames.of(uid) ?? participant.name ?? uid;
     }
 
     // Local video
@@ -1063,7 +1255,8 @@ class ActiveCallScreenState extends State<ActiveCallScreen>
   List<String> get _othersRecording => [
     for (final p
         in _room?.remoteParticipants.values ?? const <RemoteParticipant>[])
-      if (p.attributes['rec'] == '1') p.name.isEmpty ? p.identity : p.name,
+      if (p.attributes['rec'] == '1')
+        ContactNames.of(p.identity) ?? (p.name.isEmpty ? p.identity : p.name),
   ];
 
   Future<void> _toggleRecording() async {
@@ -1152,12 +1345,20 @@ class ActiveCallScreenState extends State<ActiveCallScreen>
 
     if (mounted && !_popped) {
       _popped = true;
-      final navigator = Navigator.of(context);
-      if (navigator.canPop()) {
-        navigator.pop();
-      } else {
-        navigator.pushNamedAndRemoveUntil(AppRoutes.main, (route) => false);
-      }
+      CallSession.instance.end(widget);
+    }
+  }
+
+  /// Another call was answered: this one is over. (Its room closes when the
+  /// screen goes.)
+  void endForAnotherCall() {
+    if (_isEnding) return;
+    _isEnding = true;
+    if (!_isConnecting) {
+      unawaited(CallLog.ended(widget.call.id, _durationSeconds));
+    }
+    if (!widget.call.isLink) {
+      unawaited(_callService.endCall(widget.call.id).catchError((_) {}));
     }
   }
 
@@ -1170,13 +1371,17 @@ class ActiveCallScreenState extends State<ActiveCallScreen>
     _qualityTimer?.cancel();
     _durationTimer?.cancel();
     _callStatusSubscription?.cancel();
+    _unreadSub?.cancel();
     PipService.setCallActive(false);
     PipService.stopCallForegroundService();
     _room?.removeListener(_onRoomChanged);
     _room?.disconnect();
     WakelockPlus.disable();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
-    ActiveCallScreenState.activeInstance = null;
+    CallSession.instance.removeListener(_onSession);
+    if (identical(ActiveCallScreenState.activeInstance, this)) {
+      ActiveCallScreenState.activeInstance = null;
+    }
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -1189,21 +1394,15 @@ class ActiveCallScreenState extends State<ActiveCallScreen>
 
   @override
   Widget build(BuildContext context) {
-    final isVideo = widget.call.type == CallType.video;
+    // Minimized: nothing to draw here (the small window has the picture).
+    if (!_showing) return const ColoredBox(color: Colors.black);
 
-    return PopScope(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, _) async {
-        if (!didPop) {
-          if (widget.call.type == CallType.video) {
-            await PipService.enterPipMode();
-          } else {
-            await PipService.moveToBackground();
-          }
-        }
-      },
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemBars.light,
       child: Scaffold(
         backgroundColor: Colors.black,
+        // Replying to a message must not squash the call.
+        resizeToAvoidBottomInset: false,
         body: Stack(
           fit: StackFit.expand,
           children: [
@@ -1256,9 +1455,11 @@ class ActiveCallScreenState extends State<ActiveCallScreen>
             // Above the controls layer: on a phone the top bar's row used to
             // sit over it and take the finger, so it could not be dragged or
             // tapped (a mouse in the emulator happened to miss that row).
-            // Picture-in-picture shows only the other person, never this
-            // phone's camera.
-            if (isVideo && !_isInPipMode && _smallWindowTrack != null)
+            // Picture-in-picture: the same view, at a ninth of the window.
+            if (_isInPipMode) ...[
+              if (_isSmallWindow(context))
+                ?_buildPipCorner(Alignment.bottomRight),
+            ] else if (isVideo && _smallWindowTrack != null)
               _buildDraggablePreview(context, _smallWindowTrack!),
 
             // ADD below the video area in the Stack for group calls:
@@ -1293,6 +1494,29 @@ class ActiveCallScreenState extends State<ActiveCallScreen>
                   ],
                 ),
               ),
+
+            // Everything hidden: unread messages are still pointed out.
+            if (!_isInPipMode &&
+                !_controlsVisible &&
+                _chat != null &&
+                _unread > 0)
+              Positioned(
+                top: MediaQuery.paddingOf(context).top + 8,
+                left: 8,
+                child: CallChatButton(unread: _unread, onTap: _openChat),
+              ),
+
+            // Messages that arrive during the call.
+            Positioned(
+              key: const ValueKey('messages'),
+              top: 0,
+              left: 0,
+              right: 0,
+              child: CallMessageBanner(
+                hidden: _isInPipMode,
+                hideText: _isSharingScreen,
+              ),
+            ),
           ],
         ),
       ),
@@ -1665,31 +1889,42 @@ class ActiveCallScreenState extends State<ActiveCallScreen>
                 ),
               ),
             ),
-          Text(
-            widget.call.isGroup
-                ? (widget.groupName ?? 'Group Call'.tr)
-                : (widget.otherUser?.name ?? ''),
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 20,
-              fontWeight: FontWeight.w600,
-              shadows: [Shadow(blurRadius: 8, color: Colors.black54)],
-            ),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 20,
+                    fontWeight: FontWeight.w600,
+                    shadows: [Shadow(blurRadius: 8, color: Colors.black54)],
+                  ),
+                ),
+              ),
+              if (_chat != null)
+                CallChatButton(unread: _unread, onTap: _openChat),
+              // Same as Back: use the app while the call goes on.
+              IconButton(
+                onPressed: CallSession.instance.back,
+                tooltip: 'Minimize'.tr,
+                icon: const Icon(
+                  Icons.close_fullscreen_rounded,
+                  color: Colors.white,
+                  size: 22,
+                  shadows: [Shadow(blurRadius: 8, color: Colors.black54)],
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 4),
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                _connectFailed
-                    ? 'Could not connect'.tr
-                    : _peerGoneSince != null
-                    ? 'Reconnecting...'.tr
-                    : _isConnecting
-                    ? (_joined && widget.call.isGroup
-                          ? 'Waiting for others...'.tr
-                          : 'Connecting...'.tr)
-                    : _formatDuration(_durationSeconds),
+                statusLabel,
                 style: const TextStyle(
                   color: Colors.white70,
                   fontSize: 14,

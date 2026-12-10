@@ -7,7 +7,7 @@ import '../services/secure_media.dart';
 ///   {t: 'poll', q: 'Pizza?', o: ['Yes', 'No']}
 ///   {t: 'question', q: 'Ask me anything'}
 ///   {t: 'location', n: 'Pune'}
-///   {t: 'mention', u: 'UID', n: '@rahul'}
+///   {t: 'mention', u: 'UID', n: '@rupesh'}
 typedef StorySticker = Map<String, dynamic>;
 
 /// A story: a photo, video or text shared with friends (or close friends).

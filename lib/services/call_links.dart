@@ -11,6 +11,7 @@ import '../widgets/common/animations.dart';
 import '../widgets/common/qr_sheet.dart';
 import 'call_log.dart';
 import 'call_service.dart';
+import 'call_session.dart';
 import 'deep_links.dart';
 import 'notification_service.dart';
 import 'permission_service.dart';
@@ -71,15 +72,9 @@ class CallLinks {
         ? await PermissionService.requestCameraAndMicPermission(context)
         : await PermissionService.requestMicrophonePermission(context);
     if (!granted || !context.mounted) return;
-    await Navigator.push(
+    await CallSession.instance.start(
       context,
-      MaterialPageRoute(
-        builder: (_) => ActiveCallScreen(
-          call: call,
-          isCaller: false,
-          groupName: 'Call link'.tr,
-        ),
-      ),
+      ActiveCallScreen(call: call, isCaller: false, groupName: 'Call link'.tr),
     );
   }
 

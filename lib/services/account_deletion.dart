@@ -74,18 +74,8 @@ class AccountDeletion {
     showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => PopScope(
-        canPop: false,
-        child: AlertDialog(
-          content: Row(
-            children: [
-              const CircularProgressIndicator(),
-              const SizedBox(width: 18),
-              Expanded(child: Text('Deleting your account…'.tr)),
-            ],
-          ),
-        ),
-      ),
+      builder: (_) =>
+          PopScope(canPop: false, child: const DeletingAccountDialog()),
     );
     try {
       await FirebaseFunctions.instance
@@ -161,4 +151,28 @@ class AccountDeletion {
 
   static void _snack(BuildContext context, String text) =>
       showAppSnack(context, text.tr, error: true);
+}
+
+/// Shown while the account is being deleted.
+class DeletingAccountDialog extends StatelessWidget {
+  const DeletingAccountDialog({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      // The same above and below: by itself there is more below, for buttons.
+      contentPadding: const EdgeInsets.all(24),
+      content: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          const SizedBox.square(
+            dimension: 28,
+            child: CircularProgressIndicator(strokeWidth: 3),
+          ),
+          const SizedBox(width: 18),
+          Flexible(child: Text('Deleting your account…'.tr)),
+        ],
+      ),
+    );
+  }
 }

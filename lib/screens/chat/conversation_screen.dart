@@ -3,6 +3,7 @@ import '../../services/live_query.dart';
 import '../shared/media_composer_screen.dart';
 import '../../config/system_bars.dart';
 import '../../config/chat_themes.dart';
+import '../../widgets/call/call_host.dart';
 import '../../widgets/call/start_call.dart';
 import '../../widgets/common/network_banner.dart';
 import '../../services/secure_screen.dart';
@@ -62,6 +63,9 @@ import 'shared_album_screen.dart';
 import 'voice_room_screen.dart';
 import '../../services/reminder_service.dart';
 import 'media_viewer_screen.dart';
+import '../../services/admin_events.dart';
+import '../../services/call_session.dart';
+import '../../widgets/chat/call_bubble.dart';
 
 /// One screen for both 1:1 and group conversations.
 ///
@@ -266,6 +270,9 @@ class _ConversationScreenState extends State<ConversationScreen>
     _settings.addListener(_onSettingsChanged);
     // Removed as a friend (or added back): the input bar follows.
     Relationships.revision.addListener(_onSettingsChanged);
+    CallLog.changes.addListener(_loadCalls);
+    AdminEvents.changes.addListener(_onSettingsChanged);
+    CallSession.instance.addListener(_onCallSession);
     if (_needsUnlock) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _unlockChat());
     }
@@ -287,8 +294,12 @@ class _ConversationScreenState extends State<ConversationScreen>
 
     unawaited(_captureUnread());
     unawaited(ReminderService.instance.load());
+    unawaited(_loadCalls());
     await _reload();
-    _changeSub = _repo.watch(_convId).listen((_) => _reload());
+    _changeSub = _repo.watch(_convId).listen((_) {
+      _reload();
+      _loadCalls();
+    });
 
     final live = await _repo.attachLive(_convId, _isGroup);
     if (!mounted) {
@@ -381,6 +392,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       _pinned = List<String>.from(data['pinned'] ?? const []);
       if (_isGroup) _group = group;
     });
+    if (group != null) AdminEvents.note(group, _me);
     // Out of the group: nothing new can be read, so stop listening; added
     // back: listen again.
     if (group != null && !group.isMember(_me) && _liveSub != null) {
@@ -419,8 +431,10 @@ class _ConversationScreenState extends State<ConversationScreen>
     _resumed = state == AppLifecycleState.resumed;
     if (_resumed) {
       NotificationService.instance.currentOpenChatId = _convId;
-      NotificationService.instance.clearConversationNotifications(_convId);
+      _clearNotifications();
       _reload();
+      // A call that came while the app was away was noted by its push.
+      _loadCalls();
       _markRead();
     } else {
       // Notifications should come through again while we're in the background.
@@ -437,6 +451,9 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
     _settings.removeListener(_onSettingsChanged);
     Relationships.revision.removeListener(_onSettingsChanged);
+    CallLog.changes.removeListener(_loadCalls);
+    AdminEvents.changes.removeListener(_onSettingsChanged);
+    CallSession.instance.removeListener(_onCallSession);
     _purgeTimer?.cancel();
     _floatingHide?.cancel();
     _searchDebounce?.cancel();
@@ -448,6 +465,107 @@ class _ConversationScreenState extends State<ConversationScreen>
     _scroll.dispose();
     _searchController.dispose();
     super.dispose();
+  }
+
+  // ── Calls among the messages ───────────────────────────────────────────────
+
+  /// This chat's voice and video calls, oldest first.
+  List<CallLogEntry> _calls = const [];
+
+  /// The call going on now ('' for none).
+  String _ongoingCall = '';
+
+  Future<void> _loadCalls() async {
+    if (_isSelf) return;
+    final calls = await CallLog.ofChat(
+      peer: widget.peerUid,
+      groupId: widget.groupId,
+    );
+    if (!mounted || (calls.isEmpty && _calls.isEmpty)) return;
+    final cleared = _isGroup
+        ? AppSettings.instance.clearedGroups[_convId] ?? 0
+        : 0;
+    setState(() {
+      _calls = [
+        for (final c in calls)
+          if (c.time.millisecondsSinceEpoch > cleared) c,
+      ];
+      _ongoingCall = CallSession.instance.screen?.call.id ?? '';
+    });
+  }
+
+  /// A call fills the screen, over this chat.
+  bool _covered = CallSession.instance.showing;
+
+  /// Every second of a call is a change: only its start and end matter, and
+  /// whether it covers this chat.
+  void _onCallSession() {
+    final covered = CallSession.instance.showing;
+    if (_covered && !covered) {
+      // What came meanwhile is seen now.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_resumed) return;
+        if (ModalRoute.of(context)?.isCurrent ?? true) _clearNotifications();
+        _reload();
+        _markRead();
+      });
+    }
+    _covered = covered;
+    final id = CallSession.instance.screen?.call.id ?? '';
+    if (!mounted || id == _ongoingCall) return;
+    setState(() => _ongoingCall = id);
+  }
+
+  Future<void> _callAgain(CallLogEntry c) async {
+    if (_ongoingCall == c.id) {
+      CallSession.instance.expand();
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(
+          c.isVideo ? 'Start a video call?'.tr : 'Start a voice call?'.tr,
+        ),
+        content: Text(_title),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text('Cancel'.tr),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text('Call'.tr),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await _startCall(c.isVideo ? CallType.video : CallType.voice);
+  }
+
+  Future<void> _removeCall(CallLogEntry c) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Remove this call from the chat?'.tr),
+        content: Text('It stays in your Calls tab.'.tr),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text('Cancel'.tr),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(
+              'Remove'.tr,
+              style: const TextStyle(color: AppColors.error),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await CallLog.hideInChat(c.id);
   }
 
   // ── Loading from the device ────────────────────────────────────────────────
@@ -637,8 +755,15 @@ class _ConversationScreenState extends State<ConversationScreen>
     );
   }
 
+  /// Nothing to be told about what is on screen (a call may cover it).
+  void _clearNotifications() {
+    if (CallSession.instance.showing) return;
+    NotificationService.instance.clearConversationNotifications(_convId);
+  }
+
   void _markRead() {
     if (!_resumed || !_loaded || _unreadAtOpen == null) return;
+    if (CallSession.instance.showing) return;
     final route = ModalRoute.of(context);
     if (route != null && !route.isCurrent) return;
     _repo.markRead(
@@ -924,16 +1049,59 @@ class _ConversationScreenState extends State<ConversationScreen>
     if (!_isGroup) return const [];
     final cleared = AppSettings.instance.clearedGroups[_convId] ?? 0;
     return [
-      for (final e in _group?.eventsFor(_me) ?? const <GroupEvent>[])
+      for (final e in [
+        ...?_group?.eventsFor(_me),
+        ...AdminEvents.of(_me, _convId),
+      ])
         if (e.at > cleared) e,
     ];
   }
 
-  /// Events after [after] (exclusive) and up to [upTo] (inclusive), in ms.
-  List<GroupEvent> _eventsBetween(int? after, int? upTo) => [
-    for (final e in _events)
+  /// What else happened in the chat, oldest first: calls, and in a group
+  /// who joined, left and so on.
+  List<_ChatEvent> get _chatEvents {
+    final events = _events;
+    if (events.isEmpty && _calls.isEmpty) return const [];
+    final exit = _isGroup ? _group?.exitOf(_me) : null;
+    return [
+      for (final e in events) _ChatEvent(e.at, event: e),
+      for (final c in _calls)
+        if (exit == null || c.time.millisecondsSinceEpoch <= exit.at)
+          _ChatEvent(c.time.millisecondsSinceEpoch, call: c),
+    ]..sort((a, b) => a.at.compareTo(b.at));
+  }
+
+  /// Of [all], those after [after] (exclusive) and up to [upTo] (inclusive),
+  /// in ms.
+  static List<_ChatEvent> _eventsBetween(
+    List<_ChatEvent> all,
+    int? after,
+    int? upTo,
+  ) => [
+    for (final e in all)
       if ((after == null || e.at > after) && (upTo == null || e.at <= upTo)) e,
   ];
+
+  Widget _eventRow(_ChatEvent e) {
+    final call = e.call;
+    if (call == null) return _EventBanner(text: _eventText(e.event!));
+    return IgnorePointer(
+      ignoring: _selecting,
+      child: CallBubble(
+        call: call,
+        ongoing: call.id == _ongoingCall,
+        callerName: call.isGroup && !call.outgoing && call.peer != null
+            ? _nameOf(call.peer!)
+            : null,
+        sentGradient: _theme?.gradient,
+        receivedColor: _theme?.received,
+        onTap: _canSend || call.id == _ongoingCall
+            ? () => _callAgain(call)
+            : null,
+        onLongPress: () => _removeCall(call),
+      ),
+    );
+  }
 
   String _eventText(GroupEvent e) {
     String name(String uid) =>
@@ -957,6 +1125,10 @@ class _ConversationScreenState extends State<ConversationScreen>
             ? 'created this group'.tr
             : '${'created group'.tr} "$title"';
         return e.uid == _me ? '${'You'.tr} $what' : '$who $what';
+      case 'admin':
+        return "You're now an admin".tr;
+      case 'unadmin':
+        return "You're no longer an admin".tr;
       case 'joined':
         return e.uid == _me
             ? "You joined using this group's invite link".tr
@@ -970,7 +1142,7 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   /// Banners for [events], with a day chip wherever the day changes from
   /// [dayBefore].
-  List<Widget> _eventRows(List<GroupEvent> events, DateTime? dayBefore) {
+  List<Widget> _eventRows(List<_ChatEvent> events, DateTime? dayBefore) {
     final out = <Widget>[];
     var day = dayBefore;
     for (final e in events) {
@@ -978,7 +1150,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         out.add(_DateChip(date: e.time));
         day = e.time;
       }
-      out.add(_EventBanner(text: _eventText(e)));
+      out.add(_eventRow(e));
     }
     return out;
   }
@@ -986,7 +1158,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   String? _nameOf(String uid) {
     if (uid == _me) return 'You'.tr;
     if (!_isGroup) return _peer?.name;
-    final known = _names[uid] ?? UserCache.instance.peek(uid)?.name;
+    final known = UserCache.instance.peek(uid)?.name ?? _names[uid];
     if (known != null) return known;
     _names[uid] = '…';
     UserCache.instance.get(uid).then((user) {
@@ -2865,7 +3037,11 @@ class _ConversationScreenState extends State<ConversationScreen>
   // ── Build ──────────────────────────────────────────────────────────────────
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      // Above the chat's own header: the call going on, with anyone.
+      CallBarFrame(child: _buildScreen(context));
+
+  Widget _buildScreen(BuildContext context) {
     if (_needsUnlock) {
       return Scaffold(
         appBar: AppBar(title: Text('Locked chat'.tr)),
@@ -3057,11 +3233,15 @@ class _ConversationScreenState extends State<ConversationScreen>
               'this phone and in your chat backup.',
         );
       }
-      final events = _events;
+      final events = _chatEvents;
       if (events.isNotEmpty) {
+        // With calls it reads like any chat, from the bottom.
+        final fromBottom = _calls.isNotEmpty;
+        final rows = _eventRows(events, null);
         return ListView(
+          reverse: fromBottom,
           padding: const EdgeInsets.symmetric(vertical: 10),
-          children: _eventRows(events, null),
+          children: fromBottom ? rows.reversed.toList() : rows,
         );
       }
       return EmptyState(
@@ -3074,6 +3254,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
 
     final others = _recipients;
+    final chatEvents = _chatEvents;
 
     final list = MediaQuery(
       // Text size follows the phone's own setting.
@@ -3135,8 +3316,12 @@ class _ConversationScreenState extends State<ConversationScreen>
           // under the newest message, the ones after it.
           final ts = m.timestamp.millisecondsSinceEpoch;
           final before = older == null && _hasMore
-              ? const <GroupEvent>[]
-              : _eventsBetween(older?.timestamp.millisecondsSinceEpoch, ts);
+              ? const <_ChatEvent>[]
+              : _eventsBetween(
+                  chatEvents,
+                  older?.timestamp.millisecondsSinceEpoch,
+                  ts,
+                );
           final earlierDay = [
             for (final e in before)
               if (!_sameDay(e.time, m.timestamp)) e,
@@ -3146,8 +3331,8 @@ class _ConversationScreenState extends State<ConversationScreen>
               if (_sameDay(e.time, m.timestamp)) e,
           ];
           final after = index == 0
-              ? _eventsBetween(ts, null)
-              : const <GroupEvent>[];
+              ? _eventsBetween(chatEvents, ts, null)
+              : const <_ChatEvent>[];
 
           final bubble = MessageBubble(
             message: m,
@@ -3197,7 +3382,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                 children: [
                   ..._eventRows(earlierDay, older?.timestamp),
                   if (newDay) _DateChip(date: m.timestamp),
-                  for (final e in sameDay) _EventBanner(text: _eventText(e)),
+                  for (final e in sameDay) _eventRow(e),
                   if (m.id == _unreadFromId)
                     _UnreadBar(key: _unreadKey, count: _unreadAtOpen ?? 0),
                   GestureDetector(
@@ -3887,6 +4072,17 @@ class _MenuRow extends StatelessWidget {
 }
 
 /// "Asha left", "You removed Ravi": a member-list change in a group.
+/// Something in a chat that is no message: a change in the group, or a call.
+class _ChatEvent {
+  /// When, in ms since epoch.
+  final int at;
+  final GroupEvent? event;
+  final CallLogEntry? call;
+  const _ChatEvent(this.at, {this.event, this.call});
+
+  DateTime get time => DateTime.fromMillisecondsSinceEpoch(at);
+}
+
 class _EventBanner extends StatelessWidget {
   final String text;
   const _EventBanner({required this.text});

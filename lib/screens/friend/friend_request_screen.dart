@@ -4,6 +4,7 @@ import 'package:amigos/l10n/l10n.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../../config/app_colors.dart';
+import '../../config/app_routes.dart';
 import '../../models/friend_request_model.dart';
 import '../../models/user_model.dart';
 import '../../services/firestore_service.dart';
@@ -136,6 +137,11 @@ class _FriendRequestScreenState extends State<FriendRequestScreen> {
                       contentPadding: const EdgeInsets.symmetric(
                         horizontal: 16,
                         vertical: 6,
+                      ),
+                      onTap: () => Navigator.pushNamed(
+                        context,
+                        AppRoutes.otherUserProfile,
+                        arguments: request.senderId,
                       ),
                       leading: AppAvatar(
                         imageUrl: user?.profilePic,

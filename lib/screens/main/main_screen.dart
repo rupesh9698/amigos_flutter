@@ -45,6 +45,9 @@ import '../../services/user_cache.dart';
 import '../../services/username_service.dart';
 import '../../widgets/common/animations.dart';
 import '../../widgets/common/curved_nav_bar.dart';
+import '../../services/call_session.dart';
+import '../../widgets/call/call_host.dart';
+import '../../widgets/common/update_banner.dart';
 import '../call/incoming_call_screen.dart';
 import 'fragments/chat_fragment.dart';
 import 'fragments/home_fragment.dart';
@@ -402,6 +405,8 @@ class _MainScreenState extends State<MainScreen>
       }
       if (!mounted) return;
 
+      // Already on a call: it shrinks so the new one can be seen.
+      CallSession.instance.minimize();
       await _presentIncoming(call, caller, groupName, groupImage);
     }, onError: (e) => debugPrint('incoming call stream error: $e'));
   }
@@ -797,7 +802,10 @@ class _MainScreenState extends State<MainScreen>
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) =>
+      CallBarFrame(child: _buildScreen(context));
+
+  Widget _buildScreen(BuildContext context) {
     return PopScope(
       // Back: leave selection mode → go to the Chats tab → then exit.
       canPop: !_isChatSelecting && _currentIndex == _chatsTab,
@@ -816,6 +824,7 @@ class _MainScreenState extends State<MainScreen>
         appBar: _buildAppBar(),
         body: Column(
           children: [
+            const UpdateBanner(),
             const NetworkBanner(),
             const RestoreProgress(banner: true),
             // A voice message that keeps playing after leaving its chat.

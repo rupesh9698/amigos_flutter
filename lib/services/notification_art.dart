@@ -5,11 +5,13 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/painting.dart';
+import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/widgets.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../config/app_colors.dart';
 import '../models/message_model.dart';
 import 'app_settings.dart';
 import 'chat_repository.dart';
@@ -65,6 +67,89 @@ class NotificationArt {
     }
   }
 
+  /// The photo at [url]; without one the first letter of [name], like the
+  /// app's own lists; without a letter the app's icon.
+  static Future<String?> picture(String? url, String name) async =>
+      await avatar(url) ?? await initial(name) ?? await appIcon();
+
+  /// The letter that stands for [name], or null: a phone number or an
+  /// emoji has none.
+  @visibleForTesting
+  static String? letterOf(String name) {
+    final text = name.trim();
+    if (text.isEmpty) return null;
+    final first = text.characters.first;
+    return RegExp(r'^[\p{L}\p{N}]', unicode: true).hasMatch(first)
+        ? first.toUpperCase()
+        : null;
+  }
+
+  /// A round picture with the first letter of [name].
+  static Future<String?> initial(String name) async {
+    final letter = letterOf(name);
+    if (letter == null) return null;
+    try {
+      final file = File(p.join((await _dir()).path, 'lt_${_hash(letter)}.png'));
+      if (file.existsSync() && file.lengthSync() > 0) return file.path;
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      const size = Size(_avatarSize * 1.0, _avatarSize * 1.0);
+      canvas.drawOval(
+        Offset.zero & size,
+        Paint()
+          ..isAntiAlias = true
+          ..shader = AppColors.brandGradient.createShader(Offset.zero & size),
+      );
+      final text = TextPainter(
+        text: TextSpan(
+          text: letter,
+          style: const TextStyle(
+            color: Color(0xFFFFFFFF),
+            fontSize: _avatarSize * 0.46,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      text.paint(
+        canvas,
+        size.center(Offset(-text.width / 2, -text.height / 2)),
+      );
+      text.dispose();
+      final png = await _png(recorder);
+      if (png == null) return null;
+      await file.writeAsBytes(png, flush: true);
+      return file.path;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The app's icon, round.
+  static Future<String?> appIcon() async {
+    try {
+      final file = File(p.join((await _dir()).path, 'app_icon.png'));
+      if (file.existsSync() && file.lengthSync() > 0) return file.path;
+      final logo = await rootBundle.load('assets/icon/app_logo.png');
+      final round = await _circle(logo.buffer.asUint8List());
+      if (round == null) return null;
+      await file.writeAsBytes(round, flush: true);
+      return file.path;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<List<int>?> _png(ui.PictureRecorder recorder) async {
+    final image = await recorder.endRecording().toImage(
+      _avatarSize,
+      _avatarSize,
+    );
+    final png = await image.toByteData(format: ui.ImageByteFormat.png);
+    image.dispose();
+    return png?.buffer.asUint8List();
+  }
+
   static Future<List<int>?> _circle(List<int> bytes) async {
     final codec = await ui.instantiateImageCodec(
       Uint8List.fromList(bytes),
@@ -83,11 +168,9 @@ class NotificationArt {
       image: image,
       fit: BoxFit.cover,
     );
-    final out = await recorder.endRecording().toImage(_avatarSize, _avatarSize);
-    final png = await out.toByteData(format: ui.ImageByteFormat.png);
+    final png = await _png(recorder);
     image.dispose();
-    out.dispose();
-    return png?.buffer.asUint8List();
+    return png;
   }
 
   /// A small copy of [m]'s picture (photo, video frame or sticker) for the

@@ -84,6 +84,8 @@ class ChatRepository {
 
   // ── Download state (for the bubbles) ───────────────────────────────────────
 
+  bool get downloadingAny => _downloading.isNotEmpty;
+
   bool isDownloading(String id) => _downloading.contains(id);
 
   /// The file can no longer be fetched (deleted from the server).
@@ -145,6 +147,8 @@ class ChatRepository {
     await _db.open(uid);
     _mediaDir = (await AppFolders.media()).path;
     _thumbDir = (await AppFolders.thumbs()).path;
+    // Quick: there is nothing to move except once, after an update.
+    await AppFolders.rescueMisplaced();
     _uid = uid;
 
     // Create / load this install's encryption keys and publish the public
@@ -954,6 +958,14 @@ class ChatRepository {
             await _db.markSeen(doc.id);
           }
           if (awaitingMe) acks.add(doc);
+          continue;
+        }
+
+        // This account has had it already (it stays on the server until
+        // everyone in the group has it), and it is not here: deleted by the
+        // user, or from before the app was installed again. Its keys are
+        // used up; taking it in again only left "could not be opened".
+        if (existing == null && !awaitingMe && data['pendingFor'] is List) {
           continue;
         }
 
@@ -2093,10 +2105,10 @@ class ChatRepository {
     }
     if (path == null && !running && localFilePath(m) == null) {
       final fresh = await _db.getMessage(m.id);
-      if (fresh == null || localFilePath(fresh) == null) {
-        _failed[m.id] = (at: DateTime.now(), gone: gone);
-        _notify(m.convId); // spinner → retry / "not available"
-      }
+      // Fetched meanwhile by the notification: show that copy.
+      path = fresh == null ? null : localFilePath(fresh);
+      if (path == null) _failed[m.id] = (at: DateTime.now(), gone: gone);
+      _notify(m.convId); // spinner → picture / retry / "not available"
     }
     return path;
   }

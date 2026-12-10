@@ -16,7 +16,7 @@ class LocalDb {
   LocalDb._();
   static final LocalDb instance = LocalDb._();
 
-  static const int _version = 3;
+  static const int _version = 4;
 
   /// Double Ratchet state per peer (end-to-end encryption).
   static const String _createSessions =
@@ -31,12 +31,14 @@ class LocalDb {
       '(id TEXT PRIMARY KEY, ts INTEGER NOT NULL)';
 
   /// Call history (kept on the phone; the server forgets calls after a day).
+  /// hidden: 1 = not shown in its chat any more, 2 = not in the Calls tab.
   static const String _createCalls =
       'CREATE TABLE IF NOT EXISTS calls ('
       'id TEXT PRIMARY KEY, peer TEXT, group_id TEXT, '
       'is_group INTEGER NOT NULL DEFAULT 0, type TEXT NOT NULL, '
       'direction TEXT NOT NULL, status TEXT NOT NULL, '
-      'ts INTEGER NOT NULL, duration INTEGER NOT NULL DEFAULT 0)';
+      'ts INTEGER NOT NULL, duration INTEGER NOT NULL DEFAULT 0, '
+      'hidden INTEGER NOT NULL DEFAULT 0)';
 
   Database? _db;
   String? _uid;
@@ -126,6 +128,12 @@ class LocalDb {
           }
           await db.execute(_createSeen);
           await db.execute(_createCalls);
+        }
+        // Before 3 the table did not exist: it was just made, complete.
+        if (from == 3) {
+          await db.execute(
+            'ALTER TABLE calls ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0',
+          );
         }
       },
     );
@@ -409,6 +417,12 @@ class LocalDb {
 
   Future<void> deleteConversation(String convId) async {
     await _d.delete('messages', where: 'conv_id = ?', whereArgs: [convId]);
+    // Its calls go from the chat too, but stay in the Calls tab.
+    await _d.rawUpdate(
+      'UPDATE calls SET hidden = hidden | 1 WHERE group_id = ? '
+      "OR (is_group = 0 AND IFNULL(peer, '') <> '' AND INSTR(?, peer) > 0)",
+      [convId, convId],
+    );
   }
 
   Future<int> messageCount() async {
@@ -556,22 +570,50 @@ class LocalDb {
 
   // ── Call history ───────────────────────────────────────────────────────────
 
+  /// A call already in the history is left as it is (an incoming call can
+  /// be noted twice: by its push and by the app).
   Future<void> logCall(Map<String, Object?> row) async {
-    await _d.insert('calls', row, conflictAlgorithm: ConflictAlgorithm.replace);
+    await _d.insert('calls', row, conflictAlgorithm: ConflictAlgorithm.ignore);
   }
 
   Future<void> updateCall(String id, Map<String, Object?> fields) async {
     await _d.update('calls', fields, where: 'id = ?', whereArgs: [id]);
   }
 
-  Future<List<Map<String, Object?>>> callHistory({int limit = 200}) =>
-      _d.query('calls', orderBy: 'ts DESC', limit: limit);
+  Future<List<Map<String, Object?>>> callHistory({int limit = 200}) => _d.query(
+    'calls',
+    where: 'hidden & 2 = 0',
+    orderBy: 'ts DESC',
+    limit: limit,
+  );
 
-  Future<void> clearCallHistory() => _d.delete('calls');
+  /// The calls of one chat, oldest first.
+  Future<List<Map<String, Object?>>> chatCalls({
+    String? peer,
+    String? groupId,
+  }) async {
+    final rows = await _d.query(
+      'calls',
+      where: groupId != null
+          ? 'group_id = ? AND hidden & 1 = 0'
+          : 'is_group = 0 AND peer = ? AND hidden & 1 = 0',
+      whereArgs: [groupId ?? peer],
+      orderBy: 'ts DESC',
+      limit: 300,
+    );
+    return rows.reversed.toList();
+  }
 
-  /// Every call, for backups.
+  Future<void> hideChatCall(String id) =>
+      _d.rawUpdate('UPDATE calls SET hidden = hidden | 1 WHERE id = ?', [id]);
+
+  /// Empties the Calls tab; the chats keep their calls.
+  Future<void> clearCallHistory() =>
+      _d.rawUpdate('UPDATE calls SET hidden = hidden | 2');
+
+  /// Every call still shown somewhere, for backups.
   Future<List<Map<String, Object?>>> exportCalls() =>
-      _d.query('calls', orderBy: 'ts ASC');
+      _d.query('calls', where: 'hidden & 3 <> 3', orderBy: 'ts ASC');
 
   /// Calls from a backup; ones already on this phone are kept as they are.
   Future<void> importCalls(Iterable<Map<String, Object?>> rows) async {
@@ -585,6 +627,7 @@ class LocalDb {
       'status',
       'ts',
       'duration',
+      'hidden',
     };
     await _d.transaction((txn) async {
       final batch = txn.batch();

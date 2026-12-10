@@ -11,6 +11,9 @@ import 'screens/chat/global_search_screen.dart';
 import 'screens/chat/archived_chats_screen.dart';
 import 'screens/settings/settings_screen.dart';
 import 'services/app_settings.dart';
+import 'services/call_session.dart';
+import 'services/contact_names.dart';
+import 'services/contacts_service.dart';
 import 'services/relationships.dart';
 import 'package:firebase_auth/firebase_auth.dart' show FirebaseAuth;
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -49,6 +52,7 @@ import 'services/firestore_service.dart';
 import 'services/notification_service.dart';
 import 'services/telemetry.dart';
 import 'services/two_pane.dart';
+import 'widgets/call/call_host.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -104,7 +108,12 @@ Future<void> main() async {
   // Who my friends are, from the first moment someone is signed in (also
   // when a notification or a share opens the app straight on a screen).
   FirebaseAuth.instance.authStateChanges().listen((user) {
-    if (user != null) Relationships.start(user.uid);
+    if (user != null) {
+      Relationships.start(user.uid);
+      ContactsService.instance.start(user.uid);
+    } else {
+      ContactsService.instance.stop();
+    }
   });
 
   TwoPane.routes = appRoutes;
@@ -151,11 +160,13 @@ class _AmigosAppState extends State<AmigosApp> with WidgetsBindingObserver {
     AppColors.dark = _wantsDark;
     WidgetsBinding.instance.addObserver(this);
     AppSettings.instance.addListener(_applyLook);
+    ContactNames.revision.addListener(_rebuildAll);
   }
 
   @override
   void dispose() {
     AppSettings.instance.removeListener(_applyLook);
+    ContactNames.revision.removeListener(_rebuildAll);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -186,6 +197,13 @@ class _AmigosAppState extends State<AmigosApp> with WidgetsBindingObserver {
     if (!mounted || (dark == AppColors.dark && L10n.lang == _lang)) return;
     _lang = L10n.lang;
     setState(() => AppColors.dark = dark);
+    _rebuildAll();
+  }
+
+  /// Also when someone's name in the contacts changed: names, too, are read
+  /// as the screens draw.
+  void _rebuildAll() {
+    if (!mounted) return;
     void visit(Element element) {
       element.markNeedsBuild();
       element.visitChildren(visit);
@@ -205,11 +223,12 @@ class _AmigosAppState extends State<AmigosApp> with WidgetsBindingObserver {
         title: 'Amigos',
         debugShowCheckedModeBanner: false,
         navigatorKey: NotificationService.navigatorKey,
-        navigatorObservers: [Telemetry.observer],
+        navigatorObservers: [Telemetry.observer, CallSession.instance.observer],
         theme: AppTheme.current,
         // App lock covers every screen, whichever route is on top.
-        builder: (context, child) =>
-            AppLockGate(child: child ?? const SizedBox.shrink()),
+        builder: (context, child) => AppLockGate(
+          child: CallHost(child: child ?? const SizedBox.shrink()),
+        ),
         home: const AuthWrapper(),
         routes: appRoutes,
       ),

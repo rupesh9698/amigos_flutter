@@ -8,7 +8,7 @@ Amigos is a private messaging app for Android, built with Flutter and Firebase.
 It has end-to-end encrypted chats, one-to-one and group voice and video calls,
 stories, and groups. Your chats are stored on your phone, not on the server.
 
-**Current version:** 1.5.0 (build 8). See the [release notes](release_notes_1.5.0.md).
+**Current version:** 1.5.1 (build 9). See the [release notes](release_notes_1.5.1.md).
 
 **Get it on Google Play:** [com.chat.amigos](https://play.google.com/store/apps/details?id=com.chat.amigos)
 

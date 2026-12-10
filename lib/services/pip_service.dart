@@ -95,6 +95,14 @@ class PipService {
     } catch (_) {}
   }
 
+  /// A message arrived during the call: a short vibration, and a soft tone
+  /// in the sound of the call.
+  static Future<void> messageAlert() async {
+    try {
+      await _channel.invokeMethod('messageAlert');
+    } catch (_) {}
+  }
+
   /// Lets the call see Bluetooth headsets once "Nearby devices" has been
   /// allowed (see BluetoothAudioFix on Android). True if it changed.
   static Future<bool> refreshBluetooth() async {
@@ -111,15 +119,61 @@ class PipService {
       StreamController<void>.broadcast();
   static bool _handlerSet = false;
 
+  static void _listen() {
+    if (_handlerSet) return;
+    _handlerSet = true;
+    _channel.setMethodCallHandler((call) async {
+      switch (call.method) {
+        case 'audioOutputsChanged':
+          _outputChanges.add(null);
+        case 'pipChanged':
+          _windowEvents.add(
+            call.arguments == true
+                ? CallWindowEvent.pipEntered
+                : CallWindowEvent.pipLeft,
+          );
+        case 'appOpened':
+          _windowEvents.add(CallWindowEvent.appOpened);
+        case 'callOpened':
+          _windowEvents.add(CallWindowEvent.callOpened);
+      }
+    });
+  }
+
   /// Fires when a headset connects or goes away during a call.
   static Stream<void> get audioOutputChanges {
-    if (!_handlerSet) {
-      _handlerSet = true;
-      _channel.setMethodCallHandler((call) async {
-        if (call.method == 'audioOutputsChanged') _outputChanges.add(null);
-      });
-    }
+    _listen();
     return _outputChanges.stream;
+  }
+
+  static final StreamController<CallWindowEvent> _windowEvents =
+      StreamController<CallWindowEvent>.broadcast();
+
+  /// Picture-in-picture starting and ending, and the app being opened while
+  /// it runs (Android).
+  static Stream<CallWindowEvent> get windowEvents {
+    _listen();
+    return _windowEvents.stream;
+  }
+
+  /// Another app is open for a result (photo picker, camera…).
+  static Future<bool> isPicking() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('isPicking') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// The phone's lock screen is on (a call can be answered over it).
+  static Future<bool> isPhoneLocked() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('isPhoneLocked') ?? false;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Earpiece, speaker and connected headsets (Bluetooth by name), and the
@@ -194,6 +248,19 @@ class PipService {
       await _channel.invokeMethod('stopCallService');
     } catch (_) {}
   }
+}
+
+enum CallWindowEvent {
+  pipEntered,
+
+  /// By its full-screen button, or because the app was opened.
+  pipLeft,
+
+  /// From the app icon, a notification or a link.
+  appOpened,
+
+  /// From the ongoing-call notification.
+  callOpened,
 }
 
 /// One place a call's sound can go.

@@ -95,6 +95,9 @@ public class AmigosNativePlugin implements FlutterPlugin, MethodChannel.MethodCa
               call.argument("path"), call.argument("out"),
               index == null ? 0 : index, width == null ? 1080 : width));
           break;
+        case "mediaDir":
+          result.success(mediaDir());
+          break;
         case "contentUri":
           result.success(contentUri(call.argument("path")));
           break;
@@ -140,6 +143,18 @@ public class AmigosNativePlugin implements FlutterPlugin, MethodChannel.MethodCa
         .setCategories(Collections.singleton(CONVERSATION));
     if (icon != null) builder.setIcon(icon);
     return ShortcutManagerCompat.pushDynamicShortcut(context, builder.build());
+  }
+
+  /**
+   * Android/media/<package>: the folder photos and other chat files are kept
+   * in. Answered here (not by the activity) so the push isolate, which runs
+   * without any activity, saves to the same place.
+   */
+  private String mediaDir() {
+    File[] dirs = context.getExternalMediaDirs();
+    File dir = dirs.length > 0 ? dirs[0] : null;
+    if (dir != null && !dir.exists()) dir.mkdirs();
+    return dir == null ? null : dir.getAbsolutePath();
   }
 
   private boolean setProximity(boolean on) {

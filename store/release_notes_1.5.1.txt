@@ -1,0 +1,36 @@
+<en-US>
+New in 1.5.1:
+• Use Amigos during a call, with video in a small window you can resize
+• See messages during a call and reply without leaving it
+• Calls now show in the chat
+• People show with the name in your contacts
+• Search a phone number to find or invite someone
+• Pull down in Chats for archived and locked chats
+• Pictures in more notifications
+• Deleted chats stay deleted after a backup and restore
+• Fixed missing photos and many other bugs
+</en-US>
+<hi-IN>
+1.5.1 में नया:
+• कॉल के दौरान Amigos इस्तेमाल करें, वीडियो छोटी विंडो में
+• कॉल छोड़े बिना मैसेज देखें और जवाब दें
+• कॉल अब चैट में दिखती हैं
+• लोग आपके कॉन्टैक्ट वाले नाम से दिखते हैं
+• फ़ोन नंबर खोजकर किसी को ढूँढें या आमंत्रित करें
+• आर्काइव और लॉक चैट के लिए चैट में नीचे खींचें
+• ज़्यादा नोटिफ़िकेशन में फ़ोटो
+• हटाई गई चैट बैकअप और रीस्टोर के बाद वापस नहीं आतीं
+• गायब फ़ोटो और कई दूसरी गड़बड़ियाँ ठीक
+</hi-IN>
+<mr-IN>
+1.5.1 मध्ये नवीन:
+• कॉल सुरू असताना Amigos वापरा, व्हिडिओ छोट्या विंडोमध्ये
+• कॉल न सोडता मेसेज पाहा आणि उत्तर द्या
+• कॉल आता चॅटमध्ये दिसतात
+• लोक तुमच्या संपर्कातील नावाने दिसतात
+• फोन नंबर शोधून कोणाला शोधा किंवा आमंत्रित करा
+• संग्रहित आणि लॉक चॅटसाठी चॅटमध्ये खाली ओढा
+• अधिक नोटिफिकेशनमध्ये फोटो
+• हटवलेले चॅट बॅकअप आणि रिस्टोअरनंतर परत येत नाहीत
+• गायब फोटो आणि इतर अनेक त्रुटी दुरुस्त
+</mr-IN>

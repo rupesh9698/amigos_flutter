@@ -1,4 +1,5 @@
 import '../services/secure_media.dart';
+import '../services/contact_names.dart';
 import '../services/relationships.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
@@ -10,10 +11,15 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 class UserModel {
   final String uid;
 
-  /// The username exactly as its owner typed it (e.g. `Rupesh_B`).
-  final String name;
+  /// The name this person chose for themself.
+  final String profileName;
 
-  /// Lower-case form of [name]; unique across all users.
+  /// What the app calls them: their name in this phone's contacts, if they
+  /// are in there, else the one they chose. Checked each time it is read,
+  /// so a changed contact shows everywhere at once.
+  String get name => ContactNames.of(uid) ?? profileName;
+
+  /// Lower case; unique across all users.
   final String username;
   final String _photo;
 
@@ -53,7 +59,7 @@ class UserModel {
 
   UserModel({
     required this.uid,
-    required this.name,
+    required String name,
     this.username = '',
     String profilePic = '',
     this.photoFriendsOnly = false,
@@ -64,7 +70,8 @@ class UserModel {
     required this.createdAt,
     this.e2e,
     this.blockedMe = false,
-  }) : onlineFlag = online,
+  }) : profileName = name,
+       onlineFlag = online,
        _photo = profilePic;
 
   /// `@username`, or empty for accounts that have not picked one yet.
@@ -72,7 +79,9 @@ class UserModel {
 
   /// True if [query] (already lower-cased) matches this user.
   bool matches(String query) =>
-      username.contains(query) || name.toLowerCase().contains(query);
+      username.contains(query) ||
+      name.toLowerCase().contains(query) ||
+      profileName.toLowerCase().contains(query);
 
   factory UserModel.fromMap(Map<String, dynamic> map, String uid) {
     // Privacy choices of that user, applied as the profile is read:
@@ -92,6 +101,8 @@ class UserModel {
                       Relationships.myUid,
                     ) ??
                     false));
+
+    ContactNames.seen(uid, map['phoneHash']);
 
     return UserModel(
       uid: uid,
@@ -117,7 +128,7 @@ class UserModel {
 
   Map<String, dynamic> toMap() {
     return {
-      'name': name,
+      'name': profileName,
       'username': username,
       ...SecureMedia.photoFields(_photo, oldField: 'profilePic', isNew: true),
       'online': onlineFlag,
@@ -139,7 +150,7 @@ class UserModel {
   }) {
     return UserModel(
       uid: uid,
-      name: name ?? this.name,
+      name: name ?? profileName,
       username: username ?? this.username,
       profilePic: profilePic ?? _photo,
       photoFriendsOnly: photoFriendsOnly,

@@ -1,3 +1,4 @@
+import '../common/phone_number.dart';
 import 'shared_album_card.dart';
 import '../../services/secure_media.dart';
 import 'upload_overlay.dart';
@@ -733,11 +734,23 @@ class MessageBubble extends StatelessWidget {
   }
 
   static final RegExp _tokenRegex = RegExp(
-    r'(https?://[^\s]+)|((?<=^|\s)@[a-zA-Z0-9._]{3,20})',
+    r'(https?://[^\s]+)|((?<=^|\s)@[a-zA-Z0-9._]{3,20})'
+    '|$phonePattern',
     caseSensitive: false,
   );
 
-  /// The message text with tappable links and @mentions; [trailing] is
+  /// A phone number: with its country code, or ten digits the way people
+  /// group them. Not part of a longer number, an amount or a UPI id.
+  @visibleForTesting
+  static const String phonePattern =
+      r'(?<![\w@+/\-]|\d[.,])'
+      r'(?:\+\d[\d \-()]{6,16}\d|'
+      r'(?:0|91[ \-]?)?(?:[2-9]\d{9}|[2-9]\d{4}[ \-]\d{5}|'
+      r'[2-9]\d{2}[ \-]\d{3}[ \-]\d{4}|[2-9]\d{3}[ \-]\d{3}[ \-]\d{3}|'
+      r'[2-9]\d{2}[ \-]\d{4}[ \-]\d{3}))'
+      r'(?![\w@]|[.,]\d)';
+
+  /// The message text with tappable links, numbers and @mentions; [trailing] is
   /// placed after the last word (room kept for the time).
   Widget _textWithLinks(String text, {InlineSpan? trailing}) {
     final base = TextStyle(fontSize: 15.5, color: _fg, height: 1.32);
@@ -788,7 +801,10 @@ class MessageBubble extends StatelessWidget {
             // placeholders do not allow.
             alignment: PlaceholderAlignment.middle,
             child: GestureDetector(
-              onTap: () => _launchUrl(token),
+              onTap: () =>
+                  token.startsWith(RegExp('http', caseSensitive: false))
+                  ? _launchUrl(token)
+                  : openPhoneNumber(bubbleContext, token),
               child: Text(
                 token,
                 style: base.copyWith(

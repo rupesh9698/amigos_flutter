@@ -106,9 +106,7 @@ class UserCache {
         DateTime.now().difference(at) < maxAge) {
       return Future.value(cached);
     }
-    return _flights[uid] ??= _fetch(
-      uid,
-    ).whenComplete(() {
+    return _flights[uid] ??= _fetch(uid).whenComplete(() {
       // Not an arrow: it would return the removed Future (this very one),
       // and whenComplete would wait for it for ever.
       _flights.remove(uid);

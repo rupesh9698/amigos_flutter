@@ -10,6 +10,7 @@ import '../../config/app_colors.dart';
 import '../../models/call_model.dart';
 import '../../models/user_model.dart';
 import '../../services/call_service.dart';
+import '../../services/call_session.dart';
 import '../../services/notification_service.dart';
 import '../../services/permission_service.dart';
 import '../../services/pip_service.dart';
@@ -129,16 +130,17 @@ class _IncomingCallScreenState extends State<IncomingCallScreen> {
 
     _closed = true;
     _ringTimer?.cancel();
-    Navigator.pushReplacement(
-      context,
-      MaterialPageRoute(
-        builder: (_) => ActiveCallScreen(
+    unawaited(
+      CallSession.instance.start(
+        context,
+        ActiveCallScreen(
           call: widget.call,
           otherUser: widget.caller,
           isCaller: false,
           groupName: widget.groupName,
           groupImage: widget.groupImage,
         ),
+        replace: true,
       ),
     );
   }

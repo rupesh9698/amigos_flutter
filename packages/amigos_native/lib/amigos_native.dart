@@ -29,6 +29,16 @@ class AmigosNative {
     }
   }
 
+  /// The phone's `Android/media/<package>` folder; works in every isolate.
+  static Future<String?> mediaDir() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<String>('mediaDir');
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<void> removeConversation(String id) async {
     if (!Platform.isAndroid) return;
     try {

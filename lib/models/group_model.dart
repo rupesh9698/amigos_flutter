@@ -86,13 +86,15 @@ class GroupModel {
   }
 
   /// The events [uid] may see: all of them for a member; for someone who
-  /// left, only up to the moment they left.
+  /// left, only up to the moment they left. Becoming an admin is told only
+  /// to the person it happened to, like WhatsApp.
   List<GroupEvent> eventsFor(String uid) {
     final exit = exitOf(uid);
-    if (exit == null) return events;
     return [
       for (final e in events)
-        if (e.at <= exit.at) e,
+        if ((exit == null || e.at <= exit.at) &&
+            (!e.isAdminChange || e.uid == uid))
+          e,
     ];
   }
 
@@ -132,7 +134,12 @@ class GroupModel {
       inviteCode: (map['inviteCode'] ?? '').toString(),
       pinned: List<String>.from(map['pinned'] ?? const []),
       pastMembers: List<String>.from(map['pastMembers'] ?? const []),
-      events: GroupEvent.listFrom(map['events']),
+      events: GroupEvent.listFrom([
+        ...?(map['events'] is List ? map['events'] as List : null),
+        // In a list of their own: apps before 1.5.1 would show these as
+        // "added".
+        ...?(map['adminEvents'] is List ? map['adminEvents'] as List : null),
+      ]),
     );
   }
 
@@ -166,7 +173,8 @@ class GroupModel {
 /// Something that happened to the member list, shown as a banner in the
 /// chat ("Asha left", "You removed Ravi").
 class GroupEvent {
-  /// 'created', 'added', 'joined' (invite link), 'left' or 'removed'.
+  /// 'created', 'added', 'joined' (invite link), 'left', 'removed',
+  /// 'admin' or 'unadmin' (made / no longer an admin).
   final String type;
 
   /// Who joined / left / was removed.
@@ -186,6 +194,7 @@ class GroupEvent {
   });
 
   bool get isExit => type == 'left' || type == 'removed';
+  bool get isAdminChange => type == 'admin' || type == 'unadmin';
 
   DateTime get time => DateTime.fromMillisecondsSinceEpoch(at);
 

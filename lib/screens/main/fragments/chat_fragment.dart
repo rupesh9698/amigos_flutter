@@ -17,7 +17,10 @@ import '../../../models/chat_model.dart';
 import '../../../models/group_model.dart';
 import '../../../models/message_model.dart';
 import '../../../models/user_model.dart';
+import '../../../services/admin_events.dart';
 import '../../../services/app_lock.dart';
+import '../../../services/invite.dart';
+import '../../../widgets/common/phone_number.dart';
 import '../../../services/app_settings.dart';
 import '../../chat/chat_folder_screen.dart';
 import '../../../services/chat_repository.dart';
@@ -27,6 +30,7 @@ import '../../../services/notification_service.dart';
 import '../../../widgets/chat/conversation_tile.dart';
 import '../../../widgets/chat/image_preview_dialog.dart';
 import '../../../widgets/common/animations.dart';
+import '../../../widgets/common/pull_down_rows.dart';
 
 /// One list for everything you talk in: 1:1 chats and groups together,
 /// newest first, pinned on top (like WhatsApp).
@@ -124,6 +128,9 @@ class ChatFragmentState extends State<ChatFragment> {
     }, onError: _onError);
     _groupsSub = _firestoreService.streamUserGroups(_currentUid).listen((list) {
       _memberGroups = list;
+      for (final g in list) {
+        AdminEvents.note(g, _currentUid);
+      }
       _mergeGroups();
     }, onError: _onError);
     _pastGroupsSub = _firestoreService.streamPastGroups(_currentUid).listen((
@@ -721,7 +728,7 @@ class ChatFragmentState extends State<ChatFragment> {
         1,
   ].length;
 
-  /// Rows at the top of the list leading to archived and locked chats.
+  /// Rows above the list leading to archived and locked chats.
   List<Widget> _folders(AppSettings settings) {
     if (_special ||
         _query.trim().isNotEmpty ||
@@ -851,7 +858,13 @@ class ChatFragmentState extends State<ChatFragment> {
 
     final rows = _visible(settings);
     final folders = _folders(settings);
-    final hits = _messageRows();
+    // A whole phone number: whoever has it, on Amigos or not.
+    final number = _special ? null : Invite.numberIn(_query);
+    final hits = [
+      if (number != null)
+        NumberSearchResult(key: ValueKey('number $number'), number: number),
+      ..._messageRows(),
+    ];
 
     if (rows.isEmpty && folders.isEmpty && hits.isEmpty) {
       if (_query.trim().isNotEmpty) {
@@ -909,22 +922,22 @@ class ChatFragmentState extends State<ChatFragment> {
       );
     }
 
-    return ListView.builder(
+    final list = ListView.builder(
+      // A short list can be pulled down too.
+      physics: _special ? null : const AlwaysScrollableScrollPhysics(),
       padding: EdgeInsets.only(
         top: 4,
         bottom: MediaQuery.paddingOf(context).bottom + 24,
       ),
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      itemCount: folders.length + rows.length + hits.length,
+      itemCount: rows.length + hits.length,
       // A chat moving to the top keeps its row (no fade-in replay).
       findChildIndexCallback: (key) {
         if (key is! ValueKey<String>) return null;
         final i = rows.indexWhere((r) => r.id == key.value);
-        return i < 0 ? null : folders.length + i;
+        return i < 0 ? null : i;
       },
-      itemBuilder: (context, rawIndex) {
-        if (rawIndex < folders.length) return folders[rawIndex];
-        final index = rawIndex - folders.length;
+      itemBuilder: (context, index) {
         if (index >= rows.length) return hits[index - rows.length];
         final row = rows[index];
         return FadeSlideIn(
@@ -936,6 +949,8 @@ class ChatFragmentState extends State<ChatFragment> {
         );
       },
     );
+    if (_special) return list;
+    return PullDownRows(always: rows.isEmpty, rows: folders, child: list);
   }
 
   void _onLongPress(String id, String title, {VoidCallback? onDelete}) {

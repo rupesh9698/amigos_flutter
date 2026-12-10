@@ -1,3 +1,4 @@
+import 'package:amigos/l10n/l10n.dart';
 import 'call_service.dart';
 import 'app_settings.dart';
 import 'dart:async';
@@ -18,10 +19,17 @@ import 'package:amigos_native/amigos_native.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../firebase_options.dart';
+import '../models/call_model.dart';
 import '../models/message_model.dart';
 import '../screens/call/active_call_screen.dart';
+import 'call_log.dart';
+import 'call_messages.dart';
+import 'call_session.dart';
 import 'chat_repository.dart';
+import 'contact_names.dart';
 import 'notification_art.dart';
+import 'secure_media.dart';
+import 'pip_service.dart';
 import 'session_service.dart';
 import 'user_cache.dart';
 import 'voice_room_service.dart';
@@ -101,6 +109,17 @@ Future<void> _backgroundNotificationHandler(
 }
 
 // ── Service ───────────────────────────────────────────────────────────────────
+
+/// What became of a reply.
+enum ReplyResult {
+  sent,
+
+  /// In the chat as not sent; the app tries again by itself.
+  waiting,
+
+  /// Not even that.
+  failed,
+}
 
 class NotificationService {
   NotificationService._();
@@ -511,7 +530,12 @@ class NotificationService {
     }
 
     final convId = _convIdOf(data);
-    if (convId.isNotEmpty && convId == currentOpenChatId) return;
+    // The open chat needs none, unless a call covers it.
+    if (convId.isNotEmpty &&
+        convId == currentOpenChatId &&
+        !CallSession.instance.showing) {
+      return;
+    }
     await _show(await _withDecryptedPreview(data));
   }
 
@@ -602,6 +626,7 @@ class NotificationService {
     if (uid != null) {
       final settings = AppSettings.instance;
       await settings.reloadForBackground(uid);
+      await ContactNames.load(uid);
       final convId = _convIdOf(data);
       final from = (data['fromUserId'] ?? data['callerId'] ?? '').toString();
       // An @-mention (or @everyone) still gets through a muted group.
@@ -681,12 +706,13 @@ class NotificationService {
               .catchError((Object _) => null);
     final senderName = (profile?.name.isNotEmpty ?? false)
         ? profile!.name
-        : ((data['senderName'] ?? '').toString().isNotEmpty
-              ? data['senderName'].toString()
-              : title);
+        : ContactNames.of(senderUid) ??
+              ((data['senderName'] ?? '').toString().isNotEmpty
+                  ? data['senderName'].toString()
+                  : title);
     final senderAvatar = locked
-        ? null
-        : await NotificationArt.avatar(profile?.profilePic);
+        ? await NotificationArt.appIcon()
+        : await NotificationArt.picture(profile?.profilePic, senderName);
 
     var text = locked
         ? 'New message'
@@ -703,7 +729,7 @@ class NotificationService {
     var convTitle = senderName;
     if (isGroup) {
       convTitle = groupName.isNotEmpty ? groupName : title;
-      convAvatar = null;
+      String? photo;
       if (!locked) {
         try {
           final group = await FirebaseFirestore.instance
@@ -713,10 +739,9 @@ class NotificationService {
               .timeout(const Duration(seconds: 6));
           final name = (group.data()?['name'] ?? '').toString();
           if (name.isNotEmpty) convTitle = name;
-          convAvatar = await NotificationArt.avatar(
-            group.data()?['image'] as String?,
-          );
+          photo = SecureMedia.readPhoto(group.data() ?? const {});
         } catch (_) {}
+        convAvatar = await NotificationArt.picture(photo, convTitle);
       }
     }
     if (convTitle.isEmpty) convTitle = 'Amigos';
@@ -738,6 +763,26 @@ class NotificationService {
     });
     await _saveLines(convId, lines);
     await _saveMeta(convId, convTitle, convAvatar);
+    // On the call screen: a banner of the call's own, which does not depend
+    // on the phone's notification settings. The notification itself only
+    // goes into the list.
+    final onCall = await _callFillsScreen();
+    if (onCall) {
+      CallMessages.add(
+        CallMessage(
+          id: messageId,
+          convId: convId,
+          isGroup: isGroup,
+          title: convTitle,
+          sender: isGroup && !locked ? senderName : '',
+          text: locked ? 'New message'.tr : text,
+          avatar: convAvatar,
+          picture: picture,
+          data: data,
+        ),
+      );
+      unawaited(PipService.messageAlert());
+    }
     await _postChat(
       convId: convId,
       isGroup: isGroup,
@@ -746,8 +791,17 @@ class NotificationService {
       lines: lines,
       payload: _payload(data),
       silent: false,
+      quiet: onCall,
     );
   }
+
+  /// The user is looking at a call that fills the screen. Not with the
+  /// phone locked (a call answered over the lock screen): what is shown
+  /// there is for the phone's own settings to say.
+  Future<bool> _callFillsScreen() async =>
+      CallSession.instance.fullScreen &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+      !await PipService.isPhoneLocked();
 
   /// What a message says in a notification: its text, or for media
   /// "📷 Sent you a photo" (in groups, "📷 Sent a photo"), like WhatsApp.
@@ -825,6 +879,8 @@ class NotificationService {
     required List<Map<String, dynamic>> lines,
     required String payload,
     required bool silent,
+    // Into the list only: no sound, vibration or pop-up.
+    bool quiet = false,
   }) async {
     if (lines.isEmpty) return;
     const me = Person(name: 'You', key: 'me');
@@ -858,8 +914,9 @@ class NotificationService {
       category: AndroidNotificationCategory.message,
       groupKey: _chatGroupKey,
       onlyAlertOnce: silent,
-      playSound: !silent,
-      enableVibration: !silent,
+      silent: quiet,
+      playSound: !silent && !quiet,
+      enableVibration: !silent && !quiet,
       number: unread,
       color: const Color(0xFF6C63FF),
       when: (last['ts'] as num).toInt(),
@@ -1121,16 +1178,36 @@ class NotificationService {
   }
 
   Future<void> _reply(NotificationResponse response) async {
-    final text = response.input?.trim();
     final data = _decode(response.payload);
+    final text = (response.input ?? '').trim();
+    if (text.isEmpty || _convIdOf(data).isEmpty) return;
+    if (await reply(data, text) == ReplyResult.sent) {
+      await _showReply(data, text);
+      return;
+    }
+    await _local.show(
+      id: _id('reply_failed_${_convIdOf(data)}'),
+      title: 'Reply not sent',
+      body: 'Tap to open the chat and try again.',
+      notificationDetails: const NotificationDetails(
+        android: AndroidNotificationDetails(
+          _chatChannel,
+          'Messages',
+          importance: Importance.high,
+          priority: Priority.high,
+          icon: smallIcon,
+        ),
+        iOS: DarwinNotificationDetails(),
+      ),
+      payload: response.payload,
+    );
+  }
+
+  /// Answers the message that [data] (a push, or a notification's payload)
+  /// is about.
+  Future<ReplyResult> reply(Map<String, dynamic> data, String text) async {
     final convId = _convIdOf(data);
-    if (text == null || text.isEmpty || convId.isEmpty) return;
-
     final isGroup = data['type'] == 'groupMessage';
-    final title = isGroup
-        ? (data['groupName'] ?? '').toString()
-        : (data['senderName'] ?? '').toString();
-
     try {
       final user = await _restoredUser();
       if (user == null) throw StateError('signed out');
@@ -1171,52 +1248,42 @@ class NotificationService {
         text: text,
         waitForServer: true,
       );
-      if (sent.status == MessageStatus.failed) throw StateError('not sent');
+      if (sent.status == MessageStatus.failed) return ReplyResult.waiting;
       unawaited(repo.markRead(convId, isGroup));
-
-      // Android convention: keep the notification and show the reply in it,
-      // which also stops the "sending" spinner on the reply field.
-      final lines = await _lines(convId)
-        ..add({
-          's': 'You',
-          't': text,
-          'ts': DateTime.now().millisecondsSinceEpoch,
-          'me': true,
-        });
-      await _saveLines(convId, lines);
-      if (Platform.isAndroid) {
-        final meta = await _meta(convId);
-        await _postChat(
-          convId: convId,
-          isGroup: isGroup,
-          title: (meta?.title.isNotEmpty ?? false)
-              ? meta!.title
-              : (title.isEmpty ? 'Amigos' : title),
-          avatar: meta?.avatar,
-          lines: lines,
-          payload: response.payload ?? '',
-          silent: true,
-        );
-      }
+      return ReplyResult.sent;
     } catch (e) {
-      debugPrint('notification reply failed: $e');
-      await _local.show(
-        id: _id('reply_failed_$convId'),
-        title: 'Reply not sent',
-        body: 'Tap to open the chat and try again.',
-        notificationDetails: const NotificationDetails(
-          android: AndroidNotificationDetails(
-            _chatChannel,
-            'Messages',
-            importance: Importance.high,
-            priority: Priority.high,
-            icon: smallIcon,
-          ),
-          iOS: DarwinNotificationDetails(),
-        ),
-        payload: response.payload,
-      );
+      debugPrint('reply failed: $e');
+      return ReplyResult.failed;
     }
+  }
+
+  /// Android convention: keep the notification and show the reply in it,
+  /// which also stops the "sending" spinner on the reply field.
+  Future<void> _showReply(Map<String, dynamic> data, String text) async {
+    final convId = _convIdOf(data);
+    final isGroup = data['type'] == 'groupMessage';
+    final title = (data[isGroup ? 'groupName' : 'senderName'] ?? '').toString();
+    final lines = await _lines(convId)
+      ..add({
+        's': 'You',
+        't': text,
+        'ts': DateTime.now().millisecondsSinceEpoch,
+        'me': true,
+      });
+    await _saveLines(convId, lines);
+    if (!Platform.isAndroid) return;
+    final meta = await _meta(convId);
+    await _postChat(
+      convId: convId,
+      isGroup: isGroup,
+      title: (meta?.title.isNotEmpty ?? false)
+          ? meta!.title
+          : (title.isEmpty ? 'Amigos' : title),
+      avatar: meta?.avatar,
+      lines: lines,
+      payload: _payload(data),
+      silent: true,
+    );
   }
 
   Future<void> _markRead(NotificationResponse response) async {
@@ -1238,13 +1305,38 @@ class NotificationService {
 
   // ── Calls ──────────────────────────────────────────────────────────────────
 
+  /// Someone's photo, or the letter in its place if it does not come within
+  /// [wait].
+  Future<String?> _pictureOf(
+    String uid,
+    String name, {
+    Duration wait = const Duration(seconds: 5),
+  }) async {
+    try {
+      return await Future(() async {
+        final user = uid.isEmpty ? null : await UserCache.instance.get(uid);
+        return NotificationArt.picture(user?.profilePic, name);
+      }).timeout(wait);
+    } catch (_) {
+      return NotificationArt.picture(null, name);
+    }
+  }
+
   Future<void> _showIncomingCall(Map<String, dynamic> data) async {
     final callId = (data['callId'] ?? '').toString();
     if (callId.isEmpty) return;
-    final caller = (data['callerName'] ?? 'Someone').toString();
+    final caller =
+        ContactNames.of('${data['callerId'] ?? ''}') ??
+        (data['callerName'] ?? 'Someone').toString();
     final isVideo = data['callType'] == 'video';
     final groupName = (data['groupName'] ?? '').toString();
     unawaited(CallService.markRinging(callId));
+    // Not for long: it has to ring.
+    final photo = await _pictureOf(
+      '${data['callerId'] ?? ''}',
+      caller,
+      wait: const Duration(milliseconds: 900),
+    );
 
     await _local.show(
       id: _callNotificationId(callId),
@@ -1260,6 +1352,7 @@ class NotificationService {
           importance: Importance.max,
           priority: Priority.max,
           icon: smallIcon,
+          largeIcon: photo == null ? null : FilePathAndroidBitmap(photo),
           category: AndroidNotificationCategory.call,
           fullScreenIntent: true,
           ongoing: true,
@@ -1293,11 +1386,27 @@ class NotificationService {
       ),
       payload: _payload(data),
     );
+    // The app may be closed: noted now, or a call nobody answered would
+    // never show up in the chat and the Calls tab.
+    await _logIncoming(callId);
+  }
+
+  Future<void> _logIncoming(String callId) async {
+    try {
+      final doc = await FirebaseFirestore.instance
+          .collection('calls')
+          .doc(callId)
+          .get()
+          .timeout(const Duration(seconds: 8));
+      final data = doc.data();
+      if (data != null) await CallLog.incoming(CallModel.fromMap(data, doc.id));
+    } catch (_) {}
   }
 
   Future<void> _declineCall(NotificationResponse response) async {
     final callId = (_decode(response.payload)['callId'] ?? '').toString();
     if (callId.isEmpty) return;
+    unawaited(CallLog.declined(callId));
     try {
       await FirebaseFirestore.instance.collection('calls').doc(callId).update({
         'status': 'declined',
@@ -1318,20 +1427,27 @@ class NotificationService {
     if (callId.isEmpty) return;
     await dismissCallNotification(callId);
     if (data['missed'] == 'true') {
-      final caller = (data['callerName'] ?? 'Someone').toString();
+      final callerId = (data['callerId'] ?? '').toString();
+      final me = FirebaseAuth.instance.currentUser?.uid;
+      if (me != null) await ContactNames.load(me);
+      final caller =
+          ContactNames.of(callerId) ??
+          (data['callerName'] ?? 'Someone').toString();
+      final photo = await _pictureOf(callerId, caller);
       await _local.show(
         id: _id('missed_$callId'),
         title: 'Missed call',
         body: '$caller tried to call you',
-        notificationDetails: const NotificationDetails(
+        notificationDetails: NotificationDetails(
           android: AndroidNotificationDetails(
             _missedCallChannel,
             'Missed calls',
             importance: Importance.high,
             priority: Priority.high,
             icon: smallIcon,
+            largeIcon: photo == null ? null : FilePathAndroidBitmap(photo),
             category: AndroidNotificationCategory.missedCall,
-            actions: [
+            actions: const [
               AndroidNotificationAction(
                 'call_back',
                 'Call back',
@@ -1344,7 +1460,9 @@ class NotificationService {
               ),
             ],
           ),
-          iOS: DarwinNotificationDetails(categoryIdentifier: 'missed_call'),
+          iOS: const DarwinNotificationDetails(
+            categoryIdentifier: 'missed_call',
+          ),
         ),
         payload: jsonEncode({
           'type': 'message',
@@ -1366,14 +1484,41 @@ class NotificationService {
   }
 
   Future<void> _showSocial(Map<String, dynamic> data) async {
-    final title = (data['_title'] ?? '').toString();
-    final body = (data['_body'] ?? '').toString();
+    var title = (data['_title'] ?? '').toString();
+    var body = (data['_body'] ?? '').toString();
     if (title.isEmpty) return;
+    // The server only knows the name people chose: the one they have in
+    // the contacts goes in its place.
+    final from = (data['fromUserId'] ?? '').toString();
+    final contact = ContactNames.of(from);
+    if (contact != null) {
+      final user = await UserCache.instance
+          .get(from)
+          .timeout(const Duration(seconds: 6), onTimeout: () => null)
+          .catchError((Object _) => null);
+      final chosen = user?.profileName ?? '';
+      if (chosen.isNotEmpty) {
+        title = title.replaceFirst(chosen, contact);
+        body = body.replaceFirst(chosen, contact);
+      }
+    }
     final type = (data['type'] ?? '').toString();
 
     final channel =
         _channels[type] ?? (_socialChannel, 'Other', 'Everything else');
     final urgent = _important.contains(channel.$1);
+    // Who it is about (a security alert is about nobody).
+    String? photo;
+    if (from.isNotEmpty && type != 'login_alert') {
+      final user = await UserCache.instance
+          .get(from)
+          .timeout(const Duration(seconds: 6), onTimeout: () => null)
+          .catchError((Object _) => null);
+      photo = await _pictureOf(
+        from,
+        user?.name ?? contact ?? (data['senderName'] ?? '').toString(),
+      );
+    }
     await _local.show(
       id: _id('${type}_${data['fromUserId'] ?? ''}_${data['postId'] ?? ''}'),
       title: title,
@@ -1386,6 +1531,7 @@ class NotificationService {
           importance: urgent ? Importance.high : Importance.defaultImportance,
           priority: urgent ? Priority.high : Priority.defaultPriority,
           icon: smallIcon,
+          largeIcon: photo == null ? null : FilePathAndroidBitmap(photo),
           color: const Color(0xFF6C63FF),
           styleInformation: BigTextStyleInformation(body),
         ),
@@ -1396,6 +1542,28 @@ class NotificationService {
   }
 
   // ── Navigation from a tap ──────────────────────────────────────────────────
+
+  /// Opens the chat a message came from, out of a call that fills the
+  /// screen (which goes on, small).
+  Future<void> openChat(Map<String, dynamic> data) async {
+    // A call answered over the lock screen must not uncover the chats.
+    if (await PipService.isPhoneLocked()) {
+      await PipService.moveToBackground();
+      return;
+    }
+    CallSession.instance.minimize();
+    if (_convIdOf(data) != currentOpenChatId) {
+      _navigate(data);
+      return;
+    }
+    // It was open under the call, perhaps below another page.
+    navigatorKey.currentState?.popUntil(
+      (route) =>
+          route.isFirst ||
+          route.settings.name == AppRoutes.chat ||
+          route.settings.name == AppRoutes.groupChat,
+    );
+  }
 
   void _navigate(Map<String, dynamic> data) {
     final navigator = navigatorKey.currentState;

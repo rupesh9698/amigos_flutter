@@ -554,7 +554,11 @@ class _OtherUserHeader extends StatelessWidget {
           const SizedBox(height: 4),
 
           Text(
-            user.handle,
+            // Under a contact's name, the one they gave themself.
+            user.name == user.profileName || user.profileName.isEmpty
+                ? user.handle
+                : '${user.handle} · ~${user.profileName}',
+            textAlign: TextAlign.center,
             style: TextStyle(fontSize: 14, color: AppColors.textSecondary),
           ),
 

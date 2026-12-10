@@ -8,7 +8,10 @@ import 'local_db.dart';
 /// One row of the call history.
 class CallLogEntry {
   final String id;
-  final String? peer; // other person's uid (1:1)
+
+  /// The other person's uid; for a call that came in from a group, who
+  /// started it.
+  final String? peer;
   final String? groupId;
   final bool isGroup;
   final bool isVideo;
@@ -32,6 +35,7 @@ class CallLogEntry {
   });
 
   bool get missed => !outgoing && status == 'missed';
+  bool get answered => status == 'answered';
 
   factory CallLogEntry.fromRow(Map<String, Object?> row) => CallLogEntry(
     id: row['id'] as String,
@@ -70,9 +74,9 @@ class CallLog {
     return _run(
       (db) => db.logCall({
         'id': call.id,
-        'peer': call.isGroup
-            ? null
-            : (call.callerId == me ? call.receiverId : call.callerId),
+        'peer': call.callerId != me
+            ? call.callerId
+            : (call.isGroup ? null : call.receiverId),
         'group_id': call.groupId,
         'is_group': call.isGroup ? 1 : 0,
         'type': call.type.name,
@@ -108,6 +112,27 @@ class CallLog {
       return const [];
     }
   }
+
+  /// The calls of one chat (with [peer], or of the group), oldest first.
+  static Future<List<CallLogEntry>> ofChat({
+    String? peer,
+    String? groupId,
+  }) async {
+    try {
+      await ChatRepository.instance.ensureReady();
+      final rows = await LocalDb.instance.chatCalls(
+        peer: peer,
+        groupId: groupId,
+      );
+      return rows.map(CallLogEntry.fromRow).toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Takes a call out of its chat (it stays in the Calls tab).
+  static Future<void> hideInChat(String id) =>
+      _run((db) => db.hideChatCall(id));
 
   static Future<void> clear() => _run((db) => db.clearCallHistory());
 }

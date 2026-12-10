@@ -11,6 +11,7 @@ import '../../config/app_colors.dart';
 import '../../models/call_model.dart';
 import '../../models/user_model.dart';
 import '../../services/call_service.dart';
+import '../../services/call_session.dart';
 import '../../widgets/common/animations.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -77,16 +78,17 @@ class _OutgoingCallScreenState extends State<OutgoingCallScreen> {
           unawaited(CallLog.answered(call.id));
           _left = true;
           _timeout?.cancel();
-          Navigator.pushReplacement(
-            context,
-            MaterialPageRoute(
-              builder: (_) => ActiveCallScreen(
+          unawaited(
+            CallSession.instance.start(
+              context,
+              ActiveCallScreen(
                 call: call,
                 otherUser: widget.receiver,
                 isCaller: true,
                 groupName: widget.groupName,
                 groupImage: widget.groupImage,
               ),
+              replace: true,
             ),
           );
         case CallStatus.declined:

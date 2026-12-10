@@ -130,10 +130,7 @@ class ReminderService {
         if (m.isGroup) 'groupId': m.convId else 'fromUserId': peerUid ?? '',
       }),
     );
-    reminders.value = {
-      ...reminders.value,
-      m.id: at.millisecondsSinceEpoch,
-    };
+    reminders.value = {...reminders.value, m.id: at.millisecondsSinceEpoch};
     await _save();
   }
 
